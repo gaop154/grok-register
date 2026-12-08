@@ -1,5 +1,6 @@
 """管理主注册浏览器生命周期并实现注册页面自动化操作。"""
 import gc
+import json
 import random
 import re
 import secrets
@@ -7,8 +8,9 @@ import struct
 import time
 
 from DrissionPage import Chromium
-from DrissionPage.errors import PageDisconnectedError
+from DrissionPage.errors import ContextLostError, JavaScriptError, PageDisconnectedError
 from curl_cffi import requests
+from proxy_pool import ProxyTransportError, safe_proxy_error_text
 
 browser = None
 page = None
@@ -16,16 +18,63 @@ browser_proxy_bridge = None
 browser_started_with_proxy = False
 cf_clearance = ""
 SIGNUP_URL = "https://accounts.x.ai/sign-up?redirect=grok-com"
+
+TURNSTILE_ABSENT = "ABSENT"
+TURNSTILE_LOADING = "LOADING"
+TURNSTILE_WAITING = "WAITING"
+TURNSTILE_SOLVED = "SOLVED"
+TURNSTILE_FAILED = "FAILED"
+
+
+def _mark_registration_stage(stage):
+    # Function-local import avoids an import-time cycle while keeping the browser module reusable.
+    from registration_flow import _set_registration_stage
+    return _set_registration_stage(stage)
+
+
+def _is_non_retryable_browser_error(error):
+    from registration_flow import _is_non_retryable_pre_submit_error
+    return _is_non_retryable_pre_submit_error(error)
+
+
+def _managed_proxy_mode():
+    try:
+        return str(config.get("proxy_mode", "auto") or "auto").strip().lower() in ("single", "pool")
+    except Exception:
+        return False
+
+
+def _is_pre_submit_js_transient(exc):
+    if isinstance(exc, (TimeoutError, ContextLostError, PageDisconnectedError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        message = str(exc or "").lower()
+        return "js结果解析错误" in message or "js result parsing error" in message
+    return False
+
+
+def _run_pre_submit_js(script, *args):
+    try:
+        return page.run_js(script, *args)
+    except Exception as exc:
+        if _is_pre_submit_js_transient(exc):
+            raise AccountRetryNeeded(f"提交前浏览器 JS 暂时失败: {exc}") from exc
+        raise
 _OWN_NAMES = {'is_cloudflare_block_response', 'response_preview', 'start_browser', 'enable_nsfw_for_token', 'stop_browser_proxy_bridge', 'set_tos_accepted', 'fill_email_and_submit', 'getTurnstileToken', 'set_birth_date', 'generate_random_birthdate', 'fill_profile_and_submit', 'click_email_signup_button', 'wait_for_sso_cookie', 'fill_code_and_submit', 'build_profile', 'cleanup_runtime_memory', 'open_signup_page', 'stop_browser', 'encode_grpc_nsfw_settings', 'restart_browser', 'has_profile_form', 'update_nsfw_settings', 'refresh_active_page'}
 
 
+_RUNTIME_DEPENDENCIES = (
+    "config", "get_configured_proxy", "get_proxies", "prepare_browser_proxy",
+    "create_browser_options", "page_has_proxy_error", "is_proxy_connection_error",
+    "sleep_with_cancel", "raise_if_cancelled", "AccountRetryNeeded",
+    "get_email_and_token", "release_email_lease", "get_oai_code", "get_user_agent",
+)
+
+
 def bind_runtime(namespace):
-    for name, value in namespace.items():
-        if name.startswith("__") or name in _OWN_NAMES or name in {
-            "browser", "page", "browser_proxy_bridge", "browser_started_with_proxy", "cf_clearance",
-        }:
-            continue
-        globals()[name] = value
+    for name in _RUNTIME_DEPENDENCIES:
+        if name in namespace:
+            globals()[name] = namespace[name]
 
 
 def generate_random_birthdate():
@@ -198,6 +247,7 @@ def stop_browser_proxy_bridge():
 
 def start_browser(log_callback=None, use_proxy=True):
     global browser, page, browser_proxy_bridge, browser_started_with_proxy
+    _mark_registration_stage("browser_start")
     last_exc = None
     proxy_enabled = bool(use_proxy and get_configured_proxy())
     for attempt in range(1, 5):
@@ -236,8 +286,15 @@ def start_browser(log_callback=None, use_proxy=True):
             page = None
             browser_proxy_bridge = None
             browser_started_with_proxy = False
+            if _is_non_retryable_browser_error(exc):
+                raise
             time.sleep(min(1.5 * attempt, 4))
-    raise Exception(f"浏览器启动失败，已重试4次: {last_exc}")
+    if _managed_proxy_mode() and is_proxy_connection_error(last_exc):
+        raise ProxyTransportError("Chromium 通过当前代理启动失败: %s" % safe_proxy_error_text(last_exc)) from last_exc
+    from registration_flow import RecoverablePreSubmitError
+    raise RecoverablePreSubmitError(
+        f"浏览器启动失败，已重试4次: {last_exc}"
+    ) from last_exc
 
 def stop_browser():
     global browser, page, browser_started_with_proxy
@@ -283,15 +340,31 @@ def refresh_active_page():
         restart_browser()
     return page
 
+def _raise_if_email_signup_unavailable():
+    """Stop only when the visible xAI signup page explicitly refuses email registration."""
+    try:
+        text = page.run_js("return document.body ? document.body.innerText : '';")
+    except (ContextLostError, JavaScriptError, PageDisconnectedError):
+        # A page transition can briefly invalidate this read-only diagnostic.
+        return
+    visible = " ".join(str(text or "").lower().replace("’", "'").split())
+    if "email sign-up isn't available right now" in visible:
+        from registration_flow import EmailSignupUnavailable
+        raise EmailSignupUnavailable(
+            "xAI 页面提示: Email sign-up isn’t available right now. Sign up another way."
+        )
+
+
 def click_email_signup_button(timeout=10, log_callback=None, cancel_callback=None):
     global page
     deadline = time.time() + timeout
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
+        _raise_if_email_signup_unavailable()
         if log_callback:
             log_callback("[Debug] 尝试查找“使用邮箱注册”按钮...")
 
-        clicked = page.run_js(r"""
+        clicked = _run_pre_submit_js(r"""
 function isVisible(node) {
     if (!node) return false;
     const style = window.getComputedStyle(node);
@@ -336,6 +409,7 @@ return candidates[0].text || true;
                 detail = f": {clicked}" if isinstance(clicked, str) else ""
                 log_callback(f"[*] 已点击「使用邮箱注册」按钮{detail}")
             sleep_with_cancel(2, cancel_callback)
+            _raise_if_email_signup_unavailable()
             return True
 
         if log_callback:
@@ -348,12 +422,14 @@ return candidates[0].text || true;
         page_html = page.html[:500] if page else "no page"
         log_callback(f"[Debug] 页面内容片段: {page_html}")
 
-    raise Exception("未找到「使用邮箱注册」按钮")
+    from registration_flow import RecoverablePreSubmitError
+    raise RecoverablePreSubmitError("未找到「使用邮箱注册」按钮")
 
 def open_signup_page(log_callback=None, cancel_callback=None):
     global browser, page
     raise_if_cancelled(cancel_callback)
     if browser is None:
+        _mark_registration_stage("browser_start")
         start_browser(log_callback=log_callback)
         if log_callback:
             log_callback("[*] 浏览器已启动")
@@ -369,22 +445,59 @@ def open_signup_page(log_callback=None, cancel_callback=None):
             page = browser.new_tab(SIGNUP_URL)
         page.wait.doc_loaded()
 
-    try:
+    def _open_signup_page():
+        _mark_registration_stage("page_open")
         _open_with_current_browser()
-    except Exception as e:
-        if browser_started_with_proxy and get_configured_proxy():
-            if log_callback:
-                log_callback(f"[!] 浏览器代理访问注册页失败，自动回退直连: {e}")
-            restart_browser(log_callback=log_callback, use_proxy=False)
-            _open_with_current_browser()
-        else:
+
+    try:
+        _open_signup_page()
+    except Exception as exc:
+        if _is_non_retryable_browser_error(exc) or isinstance(exc, ProxyTransportError):
             raise
+        if browser_started_with_proxy and get_configured_proxy():
+            if _managed_proxy_mode():
+                raise ProxyTransportError(
+                    "当前代理访问注册页失败: %s" % safe_proxy_error_text(exc)
+                ) from exc
+            if log_callback:
+                log_callback(f"[!] 浏览器代理访问注册页失败，自动回退直连: {exc}")
+            try:
+                restart_browser(log_callback=log_callback, use_proxy=False)
+                _open_signup_page()
+            except Exception as fallback_exc:
+                if (
+                    _is_non_retryable_browser_error(fallback_exc)
+                    or isinstance(fallback_exc, ProxyTransportError)
+                ):
+                    raise
+                from registration_flow import RecoverablePreSubmitError
+                raise RecoverablePreSubmitError(
+                    f"注册页导航暂时失败（直连回退）: {fallback_exc}"
+                ) from fallback_exc
+        else:
+            from registration_flow import RecoverablePreSubmitError
+            raise RecoverablePreSubmitError(
+                f"注册页导航暂时失败: {exc}"
+            ) from exc
 
     if browser_started_with_proxy and page_has_proxy_error(page):
+        if _managed_proxy_mode():
+            raise ProxyTransportError("Chromium 页面显示代理连接错误")
         if log_callback:
             log_callback("[!] 浏览器页面显示代理错误，自动回退直连")
-        restart_browser(log_callback=log_callback, use_proxy=False)
-        _open_with_current_browser()
+        try:
+            restart_browser(log_callback=log_callback, use_proxy=False)
+            _open_signup_page()
+        except Exception as exc:
+            if (
+                _is_non_retryable_browser_error(exc)
+                or isinstance(exc, ProxyTransportError)
+            ):
+                raise
+            from registration_flow import RecoverablePreSubmitError
+            raise RecoverablePreSubmitError(
+                f"注册页导航暂时失败（代理回退）: {exc}"
+            ) from exc
 
     sleep_with_cancel(2, cancel_callback)
     if log_callback:
@@ -409,20 +522,63 @@ return !!(givenInput && familyInput && passwordInput);
     except Exception:
         return False
 
-def fill_email_and_submit(timeout=45, log_callback=None, cancel_callback=None):
+def _release_email_lease(dev_token, email, log_callback=None):
+    release = globals().get("release_email_lease")
+    if not callable(release) or not dev_token:
+        return
+    try:
+        release(dev_token, email)
+    except Exception as exc:
+        if log_callback:
+            log_callback("[!] 邮箱租约释放失败: %s" % type(exc).__name__)
+
+
+def fill_email_and_submit(timeout=45, log_callback=None, cancel_callback=None, on_mail_created=None):
+    _mark_registration_stage("page_open")
     raise_if_cancelled(cancel_callback)
-    email, dev_token = get_email_and_token()
-    if not email or not dev_token:
-        raise Exception("获取邮箱失败")
+    email = dev_token = ""
+    try:
+        email, dev_token = get_email_and_token()
+        if not email or not dev_token:
+            raise RuntimeError("邮箱服务未返回完整凭据")
+    except Exception as exc:
+        if dev_token:
+            _release_email_lease(dev_token, email, log_callback)
+        raise_if_cancelled(cancel_callback)
+        if _is_non_retryable_browser_error(exc):
+            raise
+        from registration_flow import RecoverablePreSubmitError
+        raise RecoverablePreSubmitError(f"提交前创建邮箱失败: {exc}") from exc
+
+    try:
+        return _fill_email_form(
+            email, dev_token, timeout=timeout, log_callback=log_callback,
+            cancel_callback=cancel_callback, on_mail_created=on_mail_created,
+        )
+    finally:
+        from registration_flow import current_registration_stage
+        if current_registration_stage() != "email_submit":
+            _release_email_lease(dev_token, email, log_callback)
+
+
+def _fill_email_form(email, dev_token, timeout=45, log_callback=None, cancel_callback=None, on_mail_created=None):
     if log_callback:
         log_callback(f"[*] 已创建邮箱: {email}")
+    if on_mail_created is not None:
+        try:
+            persisted = on_mail_created(email, dev_token)
+            if persisted is False and log_callback:
+                log_callback("[!] 邮箱凭据提前保存失败；注册继续，提交成功后还会再次尝试保存")
+        except Exception as exc:
+            if log_callback:
+                log_callback(f"[!] 邮箱凭据提前保存异常；注册继续，提交成功后还会再次尝试保存: {exc}")
     deadline = time.time() + timeout
     last_diag_time = 0
     last_reclick_time = 0
     last_snapshot = None
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
-        filled = page.run_js(
+        filled_raw = _run_pre_submit_js(
             """
 const email = arguments[0];
 function isVisible(node) {
@@ -443,7 +599,7 @@ function textOf(node) {
         node.getAttribute('name'),
         node.getAttribute('id'),
         node.getAttribute('autocomplete'),
-    ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
 }
 function describeInput(node) {
     return [
@@ -453,7 +609,7 @@ function describeInput(node) {
         `placeholder=${node.getAttribute('placeholder') || ''}`,
         `aria=${node.getAttribute('aria-label') || ''}`,
         `testid=${node.getAttribute('data-testid') || ''}`,
-    ].join(' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+    ].join(' ').replace(/\\s+/g, ' ').trim().slice(0, 160);
 }
 function describeAction(node) {
     return textOf(node).slice(0, 120);
@@ -482,13 +638,13 @@ const visibleActions = Array.from(document.querySelectorAll('button, a, [role="b
     .slice(0, 10);
 const input = emailCandidates().find((node) => isVisible(node) && !node.disabled && !node.readOnly) || null;
 if (!input) {
-    return {
+    return JSON.stringify({
         state: 'not-ready',
         url: location.href,
         title: document.title,
         inputs: visibleInputs,
         buttons: visibleActions,
-    };
+    });
 }
 input.focus(); input.click();
 const valueProto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -502,30 +658,31 @@ input.dispatchEvent(new Event('change', { bubbles: true }));
 const inputType = (input.getAttribute('type') || '').toLowerCase();
 const isValid = inputType !== 'email' || input.checkValidity();
 if ((input.value || '').trim() !== email || !isValid) {
-    return {
+    return JSON.stringify({
         state: 'fill-failed',
         value: input.value || '',
         valid: isValid,
         input: describeInput(input),
         url: location.href,
-    };
+    });
 }
 input.blur();
-return {
+return JSON.stringify({
     state: 'filled',
     input: describeInput(input),
     url: location.href,
-};
+});
             """,
             email,
         )
-        state = filled.get("state") if isinstance(filled, dict) else filled
-        if isinstance(filled, dict):
-            last_snapshot = filled
+        filled = json.loads(filled_raw)
+        state = filled.get("state")
+        last_snapshot = filled
         if state == "not-ready":
+            _raise_if_email_signup_unavailable()
             now = time.time()
             if now - last_reclick_time >= 3:
-                reclicked = page.run_js(r"""
+                reclicked = _run_pre_submit_js(r"""
 function isVisible(node) {
     if (!node) return false;
     const style = window.getComputedStyle(node);
@@ -567,9 +724,9 @@ return candidates[0].text || true;
                     log_callback(f"[Debug] 邮箱输入框未出现，已再次触发邮箱注册入口{detail}")
             if log_callback and now - last_diag_time >= 5:
                 last_diag_time = now
-                inputs = " | ".join((filled or {}).get("inputs", [])[:6]) if isinstance(filled, dict) else ""
-                buttons = " | ".join((filled or {}).get("buttons", [])[:8]) if isinstance(filled, dict) else ""
-                url = (filled or {}).get("url", page.url if page else "") if isinstance(filled, dict) else (page.url if page else "")
+                inputs = " | ".join((filled or {}).get("inputs", [])[:6])
+                buttons = " | ".join((filled or {}).get("buttons", [])[:8])
+                url = (filled or {}).get("url", page.url if page else "")
                 log_callback(f"[Debug] 等待邮箱输入框: url={url}; inputs={inputs or 'none'}; buttons={buttons or 'none'}")
             sleep_with_cancel(0.5, cancel_callback)
             continue
@@ -579,6 +736,36 @@ return candidates[0].text || true;
             sleep_with_cancel(0.5, cancel_callback)
             continue
         sleep_with_cancel(0.8, cancel_callback)
+        ready_to_submit = _run_pre_submit_js(
+            r"""
+function isVisible(node) {
+    if (!node) return false;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+}
+function textOf(node) {
+    return [node.getAttribute('placeholder'), node.getAttribute('data-testid'), node.getAttribute('name'),
+            node.getAttribute('id'), node.getAttribute('autocomplete'), node.getAttribute('aria-label')]
+        .filter(Boolean).join(' ').toLowerCase();
+}
+const direct = Array.from(document.querySelectorAll('input[data-testid="email"], input[name="email"], input[type="email"], input[autocomplete="email"], input[placeholder*="mail" i], input[aria-label*="mail" i]'));
+for (const node of Array.from(document.querySelectorAll('input, textarea'))) {
+    const type = (node.getAttribute('type') || '').toLowerCase();
+    if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'file', 'search'].includes(type)) continue;
+    const meta = textOf(node);
+    if (meta.includes('email') || meta.includes('e-mail') || meta.includes('mail') || meta.includes('邮箱') || meta.includes('电子邮件')) direct.push(node);
+}
+const input = Array.from(new Set(direct)).find((node) => isVisible(node) && !node.disabled && !node.readOnly) || null;
+if (!input || !(input.value || '').trim()) return false;
+return (input.getAttribute('type') || '').toLowerCase() !== 'email' || input.checkValidity();
+            """
+        )
+        if not ready_to_submit:
+            sleep_with_cancel(0.5, cancel_callback)
+            continue
+        _mark_registration_stage("email_submit")
         clicked = page.run_js(
             r"""
 function isVisible(node) {
@@ -656,19 +843,28 @@ return 'enter';
         if clicked:
             if log_callback:
                 detail = f" ({clicked})" if isinstance(clicked, str) else ""
-                log_callback(f"[*] 已填写邮箱并提交: {email}{detail}")
+                log_callback(f"[*] 已触发邮箱提交，尚未确认服务端接受: {email}{detail}")
+            sleep_with_cancel(1, cancel_callback)
+            _raise_if_email_signup_unavailable()
             return email, dev_token
+        # JS explicitly reported no click/submission, so a later failure is
+        # still safe to restart. An exception during JS remains ambiguous.
+        _mark_registration_stage("page_open")
         sleep_with_cancel(0.5, cancel_callback)
     if last_snapshot:
         inputs = " | ".join(last_snapshot.get("inputs", [])[:6])
         buttons = " | ".join(last_snapshot.get("buttons", [])[:8])
         url = last_snapshot.get("url", page.url if page else "")
-        raise Exception(
+        from registration_flow import RecoverablePreSubmitError
+        raise RecoverablePreSubmitError(
             f"未找到邮箱输入框或注册按钮，最后页面: url={url}; inputs={inputs or 'none'}; buttons={buttons or 'none'}"
         )
-    raise Exception("未找到邮箱输入框或注册按钮")
+    from registration_flow import RecoverablePreSubmitError
+    raise RecoverablePreSubmitError("未找到邮箱输入框或注册按钮")
 
-def fill_code_and_submit(email, dev_token, timeout=180, log_callback=None, cancel_callback=None):
+def fill_code_and_submit(email, dev_token, timeout=180, transition_timeout=15, log_callback=None, cancel_callback=None):
+    from registration_flow import VerificationCodeUnavailable
+
     def _resend_code():
         page.run_js(
             r"""
@@ -682,20 +878,57 @@ return false;
             """
         )
 
-    code = get_oai_code(
-        dev_token,
-        email,
-        log_callback=log_callback,
-        cancel_callback=cancel_callback,
-        resend_callback=_resend_code,
-    )
+    _mark_registration_stage("code_wait")
+    try:
+        code = get_oai_code(
+            dev_token,
+            email,
+            log_callback=log_callback,
+            cancel_callback=cancel_callback,
+            resend_callback=_resend_code,
+        )
+    except VerificationCodeUnavailable:
+        _raise_if_email_signup_unavailable()
+        raise
     if not code:
         raise Exception("获取验证码失败")
     clean_code = str(code).replace("-", "").strip()
+    # The code is now obtained, so a transient UI failure must not trigger
+    # a new-email replay. Keep the actual submission boundary below.
+    _mark_registration_stage("code_received")
     deadline = time.time() + timeout
 
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
+        ready = page.run_js(
+            """
+const code = String(arguments[0] || '').trim();
+if (!code) return 'not-ready';
+function isVisible(node) {
+    if (!node) return false;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+}
+const aggregate = Array.from(document.querySelectorAll(
+  'input[data-input-otp=\"true\"], input[name=\"code\"], input[autocomplete=\"one-time-code\"], input[inputmode=\"numeric\"], input[inputmode=\"text\"]'
+)).find((node) => isVisible(node) && !node.disabled && !node.readOnly && Number(node.maxLength || 6) > 1);
+if (aggregate) return 'aggregate';
+const otpBoxes = Array.from(document.querySelectorAll('input')).filter((node) => {
+    if (!isVisible(node) || node.disabled || node.readOnly) return false;
+    const maxLength = Number(node.maxLength || 0);
+    const ac = String(node.autocomplete || '').toLowerCase();
+    return maxLength === 1 || ac === 'one-time-code';
+});
+return otpBoxes.length >= code.length ? 'boxes' : 'not-ready';
+            """,
+            clean_code,
+        )
+        if ready == "not-ready":
+            sleep_with_cancel(0.5, cancel_callback)
+            continue
+        _mark_registration_stage("code_submit")
         filled = page.run_js(
             """
 const code = String(arguments[0] || '').trim();
@@ -801,92 +1034,218 @@ return 'clicked';
 
         if clicked == "clicked" or clicked == "no-button":
             if log_callback:
-                log_callback(f"[*] 已填写验证码并提交: {code}")
-            sleep_with_cancel(1.5, cancel_callback)
-            return code
+                if clicked == "clicked":
+                    log_callback(f"[*] 已填写验证码并触发提交，等待资料页确认: {code}")
+                else:
+                    log_callback(f"[*] 已填写验证码，页面未显示提交按钮，等待自动提交确认: {code}")
+            transition_deadline = min(deadline, time.time() + max(1.0, float(transition_timeout)))
+            while time.time() < transition_deadline:
+                raise_if_cancelled(cancel_callback)
+                if has_profile_form(log_callback=log_callback):
+                    if log_callback:
+                        log_callback("[*] 验证码提交已确认，资料页已出现")
+                    return code
+                try:
+                    rejection = page.run_js(
+                        r"""
+const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').toLowerCase();
+const markers = [
+  'invalid code', 'incorrect code', 'wrong code', 'code expired',
+  '验证码错误', '验证码无效', '验证码已过期', '验证码不正确'
+];
+return markers.find((item) => text.includes(item)) || '';
+                        """
+                    )
+                except (ContextLostError, JavaScriptError) as exc:
+                    # A navigation can invalidate the old execution context
+                    # just before the profile form becomes observable.
+                    if log_callback:
+                        log_callback(f"[Debug] 验证码提交后页面正在切换，继续等待: {exc}")
+                    try:
+                        refresh_active_page()
+                    except Exception:
+                        pass
+                    rejection = ""
+                if rejection:
+                    raise RuntimeError(f"验证码被页面明确拒绝: {rejection}")
+                sleep_with_cancel(0.5, cancel_callback)
+            from registration_flow import VerificationSubmissionUnconfirmed
+            raise VerificationSubmissionUnconfirmed(
+                f"验证码已填写，但在 {transition_timeout}s 内未确认进入资料页"
+            )
 
         sleep_with_cancel(0.5, cancel_callback)
 
-    raise Exception("验证码已获取，但自动填写/提交失败")
+    from registration_flow import VerificationSubmissionUnconfirmed
+    raise VerificationSubmissionUnconfirmed("验证码已获取，但自动填写/提交结果无法确认")
 
-def getTurnstileToken(log_callback=None, cancel_callback=None):
+def _read_turnstile_state():
+    """只读 Turnstile 状态，不重置、不点击、不修改页面。"""
+    if page is None:
+        return {
+            "state": TURNSTILE_ABSENT,
+            "present": False,
+            "token": "",
+            "token_length": 0,
+            "widget_present": False,
+            "iframe_present": False,
+            "script_present": False,
+            "visible": False,
+        }
+
+    state_raw = page.run_js(
+        """
+try {
+  function isVisible(node) {
+    if (!node) return false;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  const input = document.querySelector('input[name="cf-turnstile-response"]');
+  let token = String((input && input.value) || '').trim();
+  if (!token && window.turnstile && typeof window.turnstile.getResponse === 'function') {
+    try {
+      token = String(window.turnstile.getResponse() || '').trim();
+    } catch (e) {
+      token = '';
+    }
+  }
+
+  const iframe = document.querySelector('iframe[src*="turnstile"]');
+  const widget = document.querySelector('div.cf-turnstile, [data-sitekey]');
+  const scriptPresent = !!document.querySelector('script[src*="turnstile"]');
+  const widgetPresent = !!input || !!iframe || !!widget;
+  const visible = isVisible(iframe) || isVisible(widget);
+
+  const nearbyText = [widget, iframe && iframe.parentElement, input && input.parentElement]
+    .filter(Boolean)
+    .map((node) => String(node.innerText || node.textContent || node.getAttribute?.('title') || ''))
+    .join(' ')
+    .toLowerCase();
+  const failed = widgetPresent && [
+    'verification failed',
+    'challenge failed',
+    'challenge expired',
+    '验证失败',
+    '验证已过期',
+    '校验失败',
+  ].some((marker) => nearbyText.includes(marker));
+
+  let state = 'ABSENT';
+  if (token) state = 'SOLVED';
+  else if (failed) state = 'FAILED';
+  else if (input || iframe) state = 'WAITING';
+  else if (widget) state = 'LOADING';
+
+  return JSON.stringify({
+    state,
+    token,
+    widget_present: widgetPresent,
+    iframe_present: !!iframe,
+    script_present: scriptPresent,
+    visible,
+  });
+} catch (e) {
+  return JSON.stringify({
+    state: 'ABSENT',
+    token: '',
+    widget_present: false,
+    iframe_present: false,
+    script_present: false,
+    visible: false,
+  });
+}
+        """
+    )
+    try:
+        state = json.loads(state_raw)
+    except (TypeError, ValueError):
+        state = {}
+
+    token = str(state.get("token") or "").strip()
+    status = str(state.get("state") or TURNSTILE_ABSENT).strip().upper()
+    if token:
+        status = TURNSTILE_SOLVED
+    if status not in {
+        TURNSTILE_ABSENT,
+        TURNSTILE_LOADING,
+        TURNSTILE_WAITING,
+        TURNSTILE_SOLVED,
+        TURNSTILE_FAILED,
+    }:
+        status = TURNSTILE_ABSENT
+
+    return {
+        "state": status,
+        "present": status != TURNSTILE_ABSENT,
+        "token": token,
+        "token_length": len(token),
+        "widget_present": bool(state.get("widget_present")),
+        "iframe_present": bool(state.get("iframe_present")),
+        "script_present": bool(state.get("script_present")),
+        "visible": bool(state.get("visible")),
+    }
+
+
+def _wait_for_turnstile(log_callback=None, cancel_callback=None, timeout=60):
+    """等待 Turnstile 自动完成或由用户在当前浏览器窗口完成。"""
     global page
     if page is None:
         raise Exception("页面未就绪，无法执行 Turnstile")
 
-    try:
-        page.run_js(
-            "try { if (window.turnstile && typeof turnstile.reset === 'function') turnstile.reset(); } catch(e) {}"
-        )
-    except Exception:
-        pass
+    timeout = max(float(timeout or 0), 0.0)
+    deadline = time.time() + timeout
+    started = time.time()
+    last_state = None
+    last_log_at = 0.0
 
-    for _ in range(0, 20):
+    while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
-        try:
-            token = page.run_js(
-                """
-try {
-  const byInput = String((document.querySelector('input[name="cf-turnstile-response"]') || {}).value || '').trim();
-  if (byInput) return byInput;
-  if (window.turnstile && typeof turnstile.getResponse === 'function') {
-    return String(turnstile.getResponse() || '').trim();
-  }
-  return '';
-} catch(e) { return ''; }
-                """
-            )
-            token = str(token or "").strip()
-            if len(token) >= 80:
-                if log_callback:
-                    log_callback(f"[*] Turnstile 已通过，token长度={len(token)}")
-                return token
+        state = _read_turnstile_state()
+        status = state["state"]
+        token = state["token"]
 
-            challenge_input = page.ele("@name=cf-turnstile-response")
-            if challenge_input:
-                wrapper = challenge_input.parent()
-                iframe = None
-                try:
-                    iframe = wrapper.shadow_root.ele("tag:iframe")
-                except Exception:
-                    iframe = None
-                if iframe:
-                    try:
-                        iframe.run_js(
-                            """
-window.dtp = 1;
-function getRandomInt(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
-let sx = getRandomInt(800, 1200);
-let sy = getRandomInt(400, 700);
-Object.defineProperty(MouseEvent.prototype, 'screenX', { value: sx });
-Object.defineProperty(MouseEvent.prototype, 'screenY', { value: sy });
-                            """
-                        )
-                    except Exception:
-                        pass
-                    try:
-                        body_sr = iframe.ele("tag:body").shadow_root
-                        btn = body_sr.ele("tag:input")
-                        if btn:
-                            btn.click()
-                    except Exception:
-                        pass
-            else:
-                # 兜底：尝试触发页面上可见的 Turnstile 容器
-                page.run_js(
-                    """
-const nodes = Array.from(document.querySelectorAll('div,span,iframe')).filter((n) => {
-  const txt = (n.className || '') + ' ' + (n.id || '') + ' ' + (n.getAttribute?.('src') || '');
-  return String(txt).toLowerCase().includes('turnstile');
-});
-if (nodes.length && typeof nodes[0].click === 'function') nodes[0].click();
-                    """
-                )
-        except Exception:
-            pass
-        sleep_with_cancel(1, cancel_callback)
+        if status == TURNSTILE_SOLVED and token:
+            if log_callback:
+                log_callback(f"[*] Cloudflare 人机验证已完成，token长度={len(token)}")
+            return token
 
-    raise Exception("Turnstile 获取 token 失败")
+        if status == TURNSTILE_ABSENT:
+            return ""
+
+        if status == TURNSTILE_FAILED:
+            raise Exception("Cloudflare 人机验证失败")
+
+        now = time.time()
+        state_changed = status != last_state
+        if log_callback and (state_changed or now - last_log_at >= 5):
+            if status == TURNSTILE_LOADING:
+                log_callback("[*] Cloudflare 人机验证组件正在加载...")
+            elif status == TURNSTILE_WAITING:
+                if state_changed and state.get("visible"):
+                    log_callback("[*] Cloudflare 人机验证等待完成，请在当前浏览器窗口完成验证")
+                else:
+                    log_callback(
+                        f"[*] 仍在等待 Cloudflare 人机验证... {int(now - started)}s"
+                    )
+            last_log_at = now
+            last_state = status
+
+        sleep_with_cancel(min(1.0, max(deadline - now, 0.0)), cancel_callback)
+
+    raise Exception("Turnstile 验证超时")
+
+
+def getTurnstileToken(log_callback=None, cancel_callback=None, timeout=60):
+    """兼容入口：等待当前页面的 Turnstile 验证完成。"""
+    return _wait_for_turnstile(
+        log_callback=log_callback,
+        cancel_callback=cancel_callback,
+        timeout=timeout,
+    )
 
 def build_profile():
     given_name_pool = [
@@ -916,8 +1275,6 @@ def fill_profile_and_submit(timeout=120, log_callback=None, cancel_callback=None
     given_name, family_name, password = build_profile()
     deadline = time.time() + timeout
     form_filled_once = False
-    wait_cf_since = None
-    last_cf_retry_at = 0.0
 
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
@@ -978,16 +1335,6 @@ const submitBtn = buttons.find((node) => {
     return t.includes('完成注册') || t.includes('创建账户') || t.includes('signup') || t.includes('createaccount');
 });
 
-// 必须等待 Cloudflare 校验通过后再提交
-const cfInput = document.querySelector('input[name="cf-turnstile-response"]');
-const cfPresent = !!cfInput
-  || !!document.querySelector('iframe[src*="turnstile"], div.cf-turnstile, [data-sitekey], script[src*="turnstile"]');
-if (cfPresent) {
-    const token = String((cfInput && cfInput.value) || '').trim();
-    const solvedByToken = token.length >= 80;
-    if (!solvedByToken) return 'wait-cloudflare:' + token.length;
-}
-
 if (submitBtn) {
     return 'ready-to-submit';
 }
@@ -997,49 +1344,6 @@ return 'filled-no-submit';
                 family_name,
                 password,
             )
-
-            if isinstance(filled, str) and filled.startswith("wait-cloudflare"):
-                form_filled_once = True
-                if log_callback:
-                    token_len = filled.split(":", 1)[1] if ":" in filled else "0"
-                    log_callback(f"[*] 资料已填写，等待 Cloudflare 人机验证通过... 当前token长度={token_len}")
-                if token_len == "0":
-                    pause_seconds = random.uniform(1, 3)
-                    if log_callback:
-                        log_callback(f"[*] Cloudflare token 为空，暂停 {pause_seconds:.1f}s 后继续检测")
-                    sleep_with_cancel(pause_seconds, cancel_callback)
-                now = time.time()
-                if wait_cf_since is None:
-                    wait_cf_since = now
-                # 卡住后自动二次复用 Turnstile 组件
-                if now - wait_cf_since >= 12 and now - last_cf_retry_at >= 8:
-                    if log_callback:
-                        log_callback("[*] Cloudflare 验证卡住，开始二次复用 Turnstile...")
-                    try:
-                        token = getTurnstileToken(log_callback=log_callback, cancel_callback=cancel_callback)
-                        if token:
-                            synced = page.run_js(
-                                """
-const token = String(arguments[0] || '').trim();
-const cfInput = document.querySelector('input[name="cf-turnstile-response"]');
-if (!cfInput || !token) return false;
-const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-if (nativeSetter) nativeSetter.call(cfInput, token);
-else cfInput.value = token;
-cfInput.dispatchEvent(new Event('input', { bubbles: true }));
-cfInput.dispatchEvent(new Event('change', { bubbles: true }));
-return String(cfInput.value || '').trim().length;
-                                """,
-                                token,
-                            )
-                            if log_callback:
-                                log_callback(f"[*] Turnstile 二次复用完成，回填长度={synced}")
-                    except Exception as cf_exc:
-                        if log_callback:
-                            log_callback(f"[Debug] Turnstile 二次复用失败: {cf_exc}")
-                    last_cf_retry_at = now
-                sleep_with_cancel(0.8, cancel_callback)
-                continue
 
             if filled in ("ready-to-submit", "filled-no-submit"):
                 form_filled_once = True
@@ -1051,6 +1355,20 @@ return String(cfInput.value || '').trim().length;
                 sleep_with_cancel(0.5, cancel_callback)
                 continue
 
+        turnstile_state = _read_turnstile_state()
+        if turnstile_state["state"] in {
+            TURNSTILE_LOADING,
+            TURNSTILE_WAITING,
+            TURNSTILE_FAILED,
+        }:
+            remaining = max(deadline - time.time(), 0.0)
+            getTurnstileToken(
+                log_callback=log_callback,
+                cancel_callback=cancel_callback,
+                timeout=remaining,
+            )
+            continue
+
         submit_state = page.run_js(
             r"""
 function isVisible(node) {
@@ -1059,15 +1377,6 @@ function isVisible(node) {
     if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
     const rect = node.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
-}
-
-const cfInput = document.querySelector('input[name="cf-turnstile-response"]');
-const cfPresent = !!cfInput
-  || !!document.querySelector('iframe[src*="turnstile"], div.cf-turnstile, [data-sitekey], script[src*="turnstile"]');
-if (cfPresent) {
-    const token = String((cfInput && cfInput.value) || '').trim();
-    const solvedByToken = token.length >= 80;
-    if (!solvedByToken) return 'wait-cloudflare:' + token.length;
 }
 
 function buttonText(node) {
@@ -1090,53 +1399,41 @@ if (!submitBtn) {
     const visibleTexts = buttons.map(buttonText).filter(Boolean).slice(0, 8).join(' | ');
     return 'no-submit-button:' + visibleTexts;
 }
-submitBtn.focus();
-submitBtn.click();
-return 'submitted';
+return 'ready-to-submit';
             """
         )
 
-        if isinstance(submit_state, str) and submit_state.startswith("wait-cloudflare"):
-            if log_callback:
-                token_len = submit_state.split(":", 1)[1] if ":" in submit_state else "0"
-                log_callback(f"[*] 等待 Cloudflare 人机验证通过后再提交... 当前token长度={token_len}")
-            now = time.time()
-            if wait_cf_since is None:
-                wait_cf_since = now
-            if now - wait_cf_since >= 12 and now - last_cf_retry_at >= 8:
+        if submit_state == "ready-to-submit":
+            _mark_registration_stage("profile_submit")
+            submit_state = page.run_js(
+                r"""
+function isVisible(node) {
+    if (!node) return false;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+}
+function buttonText(node) {
+    return [node.innerText, node.textContent, node.getAttribute('value'), node.getAttribute('aria-label'), node.getAttribute('title')]
+      .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+}
+const submitBtn = Array.from(document.querySelectorAll('button[type="submit"], button, [role="button"], input[type="submit"]'))
+    .filter((node) => isVisible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true')
+    .find((node) => {
+        const t = buttonText(node).replace(/\s+/g, '').toLowerCase();
+        return t.includes('完成注册') || t.includes('创建账户') || t.includes('signup') || t.includes('createaccount');
+    });
+if (!submitBtn) return 'submit-disappeared';
+submitBtn.focus();
+submitBtn.click();
+return 'submitted';
+                """
+            )
+            if submit_state == "submitted":
                 if log_callback:
-                    log_callback("[*] 提交前仍卡住，自动再次复用 Turnstile...")
-                try:
-                    token = getTurnstileToken(log_callback=log_callback, cancel_callback=cancel_callback)
-                    if token:
-                        synced = page.run_js(
-                            """
-const token = String(arguments[0] || '').trim();
-const cfInput = document.querySelector('input[name="cf-turnstile-response"]');
-if (!cfInput || !token) return false;
-const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-if (nativeSetter) nativeSetter.call(cfInput, token);
-else cfInput.value = token;
-cfInput.dispatchEvent(new Event('input', { bubbles: true }));
-cfInput.dispatchEvent(new Event('change', { bubbles: true }));
-return String(cfInput.value || '').trim().length;
-                            """,
-                            token,
-                        )
-                        if log_callback:
-                            log_callback(f"[*] Turnstile 二次复用完成，回填长度={synced}")
-                except Exception as cf_exc:
-                    if log_callback:
-                        log_callback(f"[Debug] Turnstile 二次复用失败: {cf_exc}")
-                last_cf_retry_at = now
-            sleep_with_cancel(0.8, cancel_callback)
-            continue
-
-        if submit_state == "submitted":
-            if log_callback:
-                log_callback(f"[*] 已填写注册资料并提交: {given_name} {family_name}")
-            return {"given_name": given_name, "family_name": family_name, "password": password}
-        wait_cf_since = None
+                    log_callback(f"[*] 已填写注册资料并提交: {given_name} {family_name}")
+                return {"given_name": given_name, "family_name": family_name, "password": password}
         if isinstance(submit_state, str) and submit_state.startswith("no-submit-button") and log_callback:
             visible_buttons = submit_state.split(":", 1)[1] if ":" in submit_state else ""
             suffix = f" 可见按钮: {visible_buttons}" if visible_buttons else ""
@@ -1150,12 +1447,14 @@ def wait_for_sso_cookie(timeout=120, log_callback=None, cancel_callback=None):
     deadline = time.time() + timeout
     last_seen_names = set()
     last_submit_retry = 0.0
-    last_cf_retry_at = 0.0
     final_no_submit_state = ""
     final_no_submit_since = None
     final_no_submit_timeout = 25
     last_wait_exception_message = ""
     last_wait_exception_at = 0.0
+    consecutive_wait_errors = 0
+    last_consecutive_error_message = ""
+    last_wait_exception = None
 
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
@@ -1170,6 +1469,38 @@ def wait_for_sso_cookie(timeout=120, log_callback=None, cancel_callback=None):
             if now - last_submit_retry >= 2.5:
                 retried = page.run_js(
                     r"""
+const titleHit = !!Array.from(document.querySelectorAll('h1,h2,div,span')).find((el) => {
+    const t = (el.textContent || '').replace(/\s+/g, '');
+    const lower = t.toLowerCase();
+    return t.includes('完成注册') || lower.includes('completeyoursignup') || lower.includes('completesignup');
+});
+return titleHit ? 'final-page' : 'not-final-page';
+                    """
+                )
+
+                if retried == "final-page":
+                    turnstile_state = _read_turnstile_state()
+                    if turnstile_state["state"] in {
+                        TURNSTILE_LOADING,
+                        TURNSTILE_WAITING,
+                        TURNSTILE_FAILED,
+                    }:
+                        if log_callback:
+                            log_callback(
+                                f"[Debug] 最终页 Cloudflare 状态: {turnstile_state['state']}, "
+                                f"token长度={turnstile_state['token_length']}"
+                            )
+                        remaining = max(deadline - time.time(), 0.0)
+                        getTurnstileToken(
+                            log_callback=log_callback,
+                            cancel_callback=cancel_callback,
+                            timeout=remaining,
+                        )
+                        last_submit_retry = now
+                        continue
+
+                    retried = page.run_js(
+                        r"""
 function isVisible(node) {
     if (!node) return false;
     const style = window.getComputedStyle(node);
@@ -1177,22 +1508,6 @@ function isVisible(node) {
     const rect = node.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
 }
-const titleHit = !!Array.from(document.querySelectorAll('h1,h2,div,span')).find((el) => {
-    const t = (el.textContent || '').replace(/\s+/g, '');
-    const lower = t.toLowerCase();
-    return t.includes('完成注册') || lower.includes('completeyoursignup') || lower.includes('completesignup');
-});
-if (!titleHit) return 'not-final-page';
-
-const cfInput = document.querySelector('input[name="cf-turnstile-response"]');
-const cfPresent = !!cfInput
-  || !!document.querySelector('iframe[src*="turnstile"], div.cf-turnstile, [data-sitekey], script[src*="turnstile"]');
-if (cfPresent) {
-    const token = String((cfInput && cfInput.value) || '').trim();
-    const solved = token.length >= 80;
-    if (!solved) return 'final-page-wait-cf:' + token.length;
-}
-
 function buttonText(node) {
     return [
         node.innerText,
@@ -1216,8 +1531,8 @@ if (!submitBtn) {
 submitBtn.focus();
 submitBtn.click();
 return 'final-page-clicked-submit';
-                    """
-                )
+                        """
+                    )
                 last_submit_retry = now
                 if log_callback and (retried == "final-page-clicked-submit" or (isinstance(retried, str) and retried.startswith("final-page-no-submit"))):
                     log_callback(f"[Debug] 最终页状态: {retried}")
@@ -1232,35 +1547,6 @@ return 'final-page-clicked-submit';
                 else:
                     final_no_submit_state = ""
                     final_no_submit_since = None
-                if log_callback and isinstance(retried, str) and retried.startswith("final-page-wait-cf"):
-                    token_len = retried.split(":", 1)[1] if ":" in retried else "0"
-                    log_callback(f"[Debug] 最终页状态: final-page-wait-cf, token长度={token_len}")
-                    if now - last_cf_retry_at >= 10:
-                        if log_callback:
-                            log_callback("[*] 最终页 Cloudflare 卡住，自动二次复用 Turnstile...")
-                        try:
-                            token = getTurnstileToken(log_callback=log_callback, cancel_callback=cancel_callback)
-                            if token:
-                                synced = page.run_js(
-                                    """
-const token = String(arguments[0] || '').trim();
-const cfInput = document.querySelector('input[name="cf-turnstile-response"]');
-if (!cfInput || !token) return false;
-const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-if (nativeSetter) nativeSetter.call(cfInput, token);
-else cfInput.value = token;
-cfInput.dispatchEvent(new Event('input', { bubbles: true }));
-cfInput.dispatchEvent(new Event('change', { bubbles: true }));
-return String(cfInput.value || '').trim().length;
-                                    """,
-                                    token,
-                                )
-                                if log_callback:
-                                    log_callback(f"[*] 最终页 Turnstile 二次复用完成，回填长度={synced}")
-                        except Exception as cf_exc:
-                            if log_callback:
-                                log_callback(f"[Debug] 最终页 Turnstile 二次复用失败: {cf_exc}")
-                        last_cf_retry_at = now
 
             cookies = page.cookies(all_domains=True, all_info=True) or []
             for item in cookies:
@@ -1278,23 +1564,41 @@ return String(cfInput.value || '').trim().length;
                     if log_callback:
                         log_callback("[*] 已获取到 sso cookie")
                     return value
+            # A completed polling iteration breaks any previous exception streak.
+            consecutive_wait_errors = 0
+            last_consecutive_error_message = ""
         except PageDisconnectedError:
+            consecutive_wait_errors = 0
+            last_consecutive_error_message = ""
             refresh_active_page()
         except AccountRetryNeeded:
             raise
-        except Exception as exc:
+        except ProxyTransportError:
+            raise
+        except (ContextLostError, JavaScriptError) as exc:
+            last_wait_exception = exc
+            message = f"{exc.__class__.__name__}: {exc}"
+            if message == last_consecutive_error_message:
+                consecutive_wait_errors += 1
+            else:
+                consecutive_wait_errors = 1
+                last_consecutive_error_message = message
             if log_callback:
                 now = time.time()
-                message = f"{exc.__class__.__name__}: {exc}"
                 if message != last_wait_exception_message or now - last_wait_exception_at >= 10:
-                    log_callback(f"[Debug] 等待 sso cookie 时出现异常，将继续等待: {message}")
+                    log_callback(f"[Debug] 等待 sso cookie 时出现瞬时异常 ({consecutive_wait_errors}/3): {message}")
                     last_wait_exception_message = message
                     last_wait_exception_at = now
+            if consecutive_wait_errors >= 3:
+                raise RuntimeError(f"等待 sso cookie 连续瞬时异常: {last_wait_exception.__class__.__name__}: {last_wait_exception}") from last_wait_exception
+        except Exception:
+            raise
 
         sleep_with_cancel(1, cancel_callback)
 
+    cause = "" if last_wait_exception is None else f"; last_error={last_wait_exception.__class__.__name__}: {last_wait_exception}"
     raise Exception(
-        f"等待超时：未获取到 sso cookie。已看到 cookies: {sorted(last_seen_names)}"
+        f"等待超时：未获取到 sso cookie。已看到 cookies: {sorted(last_seen_names)}{cause}"
     )
 
 

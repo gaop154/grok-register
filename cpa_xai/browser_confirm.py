@@ -33,7 +33,9 @@ def _project_root() -> Path:
 
 
 def _debug_shot_dir() -> Path:
-    folder = _project_root() / "screenshots"
+    data_dir = str(os.environ.get("GROK_REGISTER_DATA_DIR") or "").strip()
+    root = Path(data_dir).expanduser() if data_dir else _project_root()
+    folder = root / "screenshots"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -173,6 +175,42 @@ def _cookie_banner_visible(text: str) -> bool:
     )
 
 
+def _click_cookie_button(page: Any, label: str, log: LogFn) -> bool:
+    target = None
+    for attempt in range(3):
+        target = _find_button_exact(page, label)
+        if target:
+            try:
+                target.click()
+                log("clicked cookie button: %s" % label)
+                return True
+            except Exception as exc:
+                if attempt < 2:
+                    log(
+                        "cookie button not ready %s (attempt %s/3): %s"
+                        % (label, attempt + 1, exc)
+                    )
+        if attempt < 2:
+            _sleep(0.35)
+    if target:
+        try:
+            target.click(by_js=True)
+            log("clicked cookie button by JS: %s" % label)
+            return True
+        except Exception as exc:
+            log("cookie button click failed %s: %s" % (label, exc))
+    return False
+
+
+def _wait_cookie_banner_gone(page: Any, timeout_sec: float = 1.5) -> bool:
+    deadline = time.time() + float(timeout_sec)
+    while time.time() < deadline:
+        if not _cookie_banner_visible(_visible_text(page)):
+            return True
+        _sleep(0.15)
+    return False
+
+
 def _dismiss_cookie_banner(page: Any, log: LogFn) -> bool:
     for label in (
         "接受所有 Cookie",
@@ -186,9 +224,12 @@ def _dismiss_cookie_banner(page: Any, log: LogFn) -> bool:
         "接受",
         "Accept",
     ):
-        if _click_exact(page, [label], log, real=True):
+        if not _click_cookie_button(page, label, log):
+            continue
+        if _wait_cookie_banner_gone(page):
             log("cookie banner dismissed: %s" % label)
             return True
+        log("cookie button clicked but banner remains: %s" % label)
     return False
 
 
@@ -529,18 +570,22 @@ def mint_with_browser(
     poll_timeout_sec: float = 15.0,
 ):
     from .oauth_device import OAuthDeviceError, poll_device_token, request_device_code
-    from .proxyutil import proxy_log_label, resolve_proxy, set_runtime_proxy
+    from .proxyutil import prepare_http_compatible_proxy, proxy_log_label, resolve_proxy, set_runtime_proxy
 
     logger = poll_log or _noop_log
     own_browser = None
     owned = False
+    http_bridge = None
+    thread = None
+    stop_event = None
     work_page = None if force_standalone else page
     resolved = resolve_proxy(proxy)
     set_runtime_proxy(resolved or None)
     success = False
     try:
+        http_proxy, http_bridge = prepare_http_compatible_proxy(resolved, log=logger)
         session = request_device_code(
-            proxy=resolved or None,
+            proxy=http_proxy,
             timeout=float(request_timeout_sec),
             cancel=cancel,
             retries=2,
@@ -548,7 +593,7 @@ def mint_with_browser(
         logger("device user_code=%s expires_in=%s proxy=%s" % (session.user_code, session.expires_in, proxy_log_label(resolved) or "(none)"))
         if work_page is None:
             own_browser, work_page, owned = acquire_mint_browser(
-                proxy=resolved or None,
+                proxy=resolved,
                 headless=headless,
                 reuse=reuse_browser,
                 recycle_every=recycle_every,
@@ -583,7 +628,7 @@ def mint_with_browser(
                     expires_in=min(session.expires_in, int(browser_timeout_sec) + 60),
                     log=logger,
                     cancel=combined_cancel,
-                    proxy=resolved or None,
+                    proxy=http_proxy,
                     timeout=float(poll_timeout_sec),
                 )
                 token_box["token"] = result
@@ -645,8 +690,17 @@ def mint_with_browser(
             raise error_box["err"]
         raise OAuthDeviceError("token poll thread ended without result")
     finally:
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(5.0, float(poll_timeout_sec) + 1.0))
+            if thread.is_alive():
+                logger("OAuth polling thread exceeded shutdown timeout")
         if own_browser is not None:
             if owned:
                 close_standalone(own_browser)
             else:
                 release_mint_browser(owned=False, success=success, log=logger)
+        if http_bridge is not None:
+            http_bridge.stop()
+        set_runtime_proxy(None)

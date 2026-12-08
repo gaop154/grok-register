@@ -4,7 +4,10 @@ import os
 import tempfile
 import urllib.parse
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+CONFIG_FILE = os.path.abspath(os.path.expanduser(
+    os.environ.get("GROK_REGISTER_CONFIG_FILE")
+    or os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+))
 
 DEFAULT_CONFIG = {
     "duckmail_api_key": "",
@@ -19,9 +22,37 @@ DEFAULT_CONFIG = {
     "cloudmail_public_token": "",
     "cloudmail_domains": "",
     "cloudmail_path_messages": "/api/public/emailList",
+    "outlook_accounts_file": "./output/mailboxes/outlook-accounts.txt",
+    "database_path": "./data/grok-register.sqlite3",
+    "proxy_mode": "auto",
     "proxy": "",
+    "proxy_fallback": "none",
+    "proxy_pool_file": "",
+    "proxy_pool_subscription_url": "",
+    "proxy_pool_subscription_proxy": "",
+    "proxy_pool_endpoint_mode": "auto",
+    "proxy_pool_refresh_interval_sec": 900,
+    "proxy_pool_probe_interval_sec": 900,
+    "proxy_pool_probe_timeout_sec": 15,
+    "proxy_pool_probe_provider": "cloudflare",
+    "proxy_pool_probe_dual_stack": True,
+    "proxy_pool_max_concurrent_per_node": 1,
+    "proxy_pool_acquire_timeout_sec": 30,
+    "proxy_protocol_backend": "auto",
+    "proxy_singbox_path": "",
+    "proxy_protocol_start_timeout_sec": 10,
+    "proxy_runtime_idle_ttl_sec": 120,
+    "proxy_runtime_cache_max": 32,
+    "proxy_pool_persist_health": False,
+    "proxy_pool_state_file": "./proxy_pool_state.json",
+    "proxy_pool_subscription_public_only": False,
+    "proxy_pool_preflight_enabled": True,
     "enable_nsfw": True,
+    "sso_risk_gate_enabled": True,
+    "sso_risk_rejected_file": "./sso_risk_rejected.txt",
     "register_count": 1,
+    "multi_thread_enabled": False,
+    "multi_thread_workers": 4,
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
     "grok2api_auto_add_local": False,
     "grok2api_local_token_file": "",
@@ -54,6 +85,7 @@ DEFAULT_CONFIG = {
 
 config = DEFAULT_CONFIG.copy()
 
+
 class ConfigError(RuntimeError):
     pass
 
@@ -74,42 +106,63 @@ def _require_int(cfg, key, minimum, maximum):
     return value
 
 
-def _require_string(cfg, key, path=False):
+def _require_string(cfg, key):
     value = cfg.get(key)
     if not isinstance(value, str):
         raise ConfigError(f"配置项 {key} 必须是字符串")
     value = value.strip() if key not in ("user_agent",) else value
     if "\x00" in value:
         raise ConfigError(f"配置项 {key} 包含非法空字符")
-    if path and value:
-        os.path.expanduser(value)
     return value
 
 
 def validate_config_structure(raw):
     if not isinstance(raw, dict):
         raise ConfigError("config root must be a JSON object")
+    unknown = sorted(set(raw) - set(DEFAULT_CONFIG))
+    if unknown:
+        raise ConfigError("未知配置项: " + ", ".join(unknown))
     cfg = {**DEFAULT_CONFIG, **raw}
     bool_keys = (
-        "enable_nsfw", "grok2api_auto_add_local", "grok2api_auto_add_remote",
+        "enable_nsfw", "sso_risk_gate_enabled", "grok2api_auto_add_local", "grok2api_auto_add_remote",
         "grok2api_allow_legacy_full_save", "cpa_export_enabled",
         "cpa_copy_to_hotload", "cpa_headless", "cpa_force_standalone",
-        "cpa_mint_cookie_inject",
+        "cpa_mint_cookie_inject", "multi_thread_enabled",
+        "proxy_pool_probe_dual_stack", "proxy_pool_persist_health",
+        "proxy_pool_subscription_public_only", "proxy_pool_preflight_enabled",
     )
     for key in bool_keys:
         cfg[key] = _require_bool(cfg, key)
     cfg["register_count"] = _require_int(cfg, "register_count", 1, 2500)
+    cfg["multi_thread_workers"] = _require_int(cfg, "multi_thread_workers", 1, 8)
+    cfg["proxy_pool_refresh_interval_sec"] = _require_int(cfg, "proxy_pool_refresh_interval_sec", 0, 86400)
+    cfg["proxy_pool_probe_interval_sec"] = _require_int(cfg, "proxy_pool_probe_interval_sec", 0, 86400)
+    cfg["proxy_pool_probe_timeout_sec"] = _require_int(cfg, "proxy_pool_probe_timeout_sec", 3, 120)
+    cfg["proxy_pool_max_concurrent_per_node"] = _require_int(cfg, "proxy_pool_max_concurrent_per_node", 1, 64)
+    cfg["proxy_pool_acquire_timeout_sec"] = _require_int(cfg, "proxy_pool_acquire_timeout_sec", 1, 600)
+    cfg["proxy_protocol_start_timeout_sec"] = _require_int(cfg, "proxy_protocol_start_timeout_sec", 3, 60)
+    cfg["proxy_runtime_idle_ttl_sec"] = _require_int(cfg, "proxy_runtime_idle_ttl_sec", 0, 3600)
+    cfg["proxy_runtime_cache_max"] = _require_int(cfg, "proxy_runtime_cache_max", 1, 256)
     cfg["cpa_mint_timeout_sec"] = _require_int(cfg, "cpa_mint_timeout_sec", 30, 1800)
     cfg["cpa_oidc_request_timeout_sec"] = _require_int(cfg, "cpa_oidc_request_timeout_sec", 3, 120)
     cfg["cpa_oidc_poll_timeout_sec"] = _require_int(cfg, "cpa_oidc_poll_timeout_sec", 3, 120)
     string_keys = tuple(key for key, value in DEFAULT_CONFIG.items() if isinstance(value, str))
-    path_keys = {"grok2api_local_token_file", "api_reverse_tools", "cpa_auth_dir", "cpa_hotload_dir"}
+    path_keys = {
+        "database_path", "grok2api_local_token_file", "api_reverse_tools", "cpa_auth_dir", "cpa_hotload_dir",
+        "proxy_pool_file", "proxy_singbox_path", "proxy_pool_state_file",
+        "sso_risk_rejected_file", "outlook_accounts_file",
+    }
     for key in string_keys:
-        cfg[key] = _require_string(cfg, key, path=key in path_keys)
+        cfg[key] = _require_string(cfg, key)
     enums = {
-        "email_provider": {"duckmail", "yyds", "cloudflare", "cloudmail"},
+        "email_provider": {"duckmail", "yyds", "cloudflare", "cloudmail", "outlook"},
         "cloudflare_auth_mode": {"query-key", "bearer", "x-api-key", "x-admin-auth", "none"},
         "grok2api_pool_name": {"ssoBasic", "ssoSuper"},
+        "proxy_mode": {"auto", "direct", "single", "pool"},
+        "proxy_fallback": {"none", "direct", "single"},
+        "proxy_pool_endpoint_mode": {"auto", "fixed", "rotating"},
+        "proxy_pool_probe_provider": {"cloudflare", "ipinfo"},
+        "proxy_protocol_backend": {"auto", "sing-box", "native-only"},
     }
     for key, allowed in enums.items():
         value = cfg.get(key, DEFAULT_CONFIG.get(key, ""))
@@ -131,6 +184,7 @@ def validate_config_structure(raw):
     url_keys = {
         "cloudflare_api_base", "cloudmail_api_base",
         "grok2api_remote_base", "cpa_base_url",
+        "proxy_pool_subscription_url",
     }
     for key in url_keys:
         value = cfg[key]
@@ -161,6 +215,27 @@ def validate_run_requirements(cfg):
             raise ConfigError("Cloud Mail 模式缺少必需配置: " + ", ".join(missing))
     if provider == "yyds" and not (cfg["yyds_api_key"] or cfg["yyds_jwt"]):
         raise ConfigError("YYDS 模式需要至少配置 yyds_api_key 或 yyds_jwt")
+    if provider == "outlook":
+        path = os.path.realpath(os.path.abspath(os.path.expanduser(cfg["outlook_accounts_file"])))
+        if not os.path.isfile(path):
+            raise ConfigError(f"Outlook 模式需要有效的账号池文件: {path}")
+        try:
+            from outlook_mailbox_pool import get_outlook_mailbox_pool_capacity
+            count = get_outlook_mailbox_pool_capacity(path)
+        except Exception as exc:
+            raise ConfigError(f"Outlook 账号池校验失败: {exc}") from exc
+        if int(count) <= 0:
+            raise ConfigError("Outlook 账号池没有有效账号")
+
+    if cfg["proxy_mode"] == "single" and not cfg["proxy"]:
+        raise ConfigError("single 代理模式必须配置 proxy")
+    if cfg["proxy_mode"] == "pool" and not (cfg["proxy_pool_file"] or cfg["proxy_pool_subscription_url"]):
+        raise ConfigError("pool 代理模式至少需要 proxy_pool_file 或 proxy_pool_subscription_url")
+    if cfg["proxy_fallback"] == "single" and not cfg["proxy"]:
+        raise ConfigError("proxy_fallback=single 时必须配置 proxy")
+    if cfg["proxy_pool_persist_health"] and not cfg["proxy_pool_state_file"]:
+        raise ConfigError("启用代理健康状态持久化时必须配置 proxy_pool_state_file")
+
     if cfg["grok2api_auto_add_remote"]:
         if not cfg["grok2api_remote_base"]:
             raise ConfigError("远端 token 入池缺少必需配置: grok2api_remote_base")
@@ -183,7 +258,6 @@ def validate_config(raw):
     return validate_run_requirements(raw)
 
 
-
 def _replace_config(value):
     config.clear()
     config.update(value)
@@ -195,12 +269,14 @@ def load_config():
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as handle:
                 loaded = json.load(handle)
-            return _replace_config(validate_config_structure(loaded))
+            result = _replace_config(validate_config_structure(loaded))
+            return result
         except ConfigError:
             raise
         except Exception as exc:
             raise ConfigError(f"配置文件解析失败: {CONFIG_FILE}: {exc}") from exc
-    return _replace_config(validate_config_structure(DEFAULT_CONFIG.copy()))
+    result = _replace_config(validate_config_structure(DEFAULT_CONFIG.copy()))
+    return result
 
 
 def save_config():

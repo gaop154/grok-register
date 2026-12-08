@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import threading
 import time
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 LogFn = Callable[[str], None]
@@ -29,13 +28,10 @@ def create_standalone_page(proxy: Optional[str] = None, headless: bool = False, 
         raise BrowserConfirmError("DrissionPage not installed") from exc
 
     options = None
-    package_root = Path(__file__).resolve().parents[1]
     try:
         from browser_runtime import create_browser_options
 
-        options = create_browser_options(
-            extension_path=package_root / "turnstilePatch"
-        )
+        options = create_browser_options()
         logger("using shared browser_runtime.create_browser_options")
     except Exception as exc:  # noqa: BLE001
         logger("shared browser options unavailable: %s" % exc)
@@ -55,14 +51,9 @@ def create_standalone_page(proxy: Optional[str] = None, headless: bool = False, 
             "--window-size=1280,900",
         ):
             options.set_argument(flag)
-        extension = str(package_root / "turnstilePatch")
-        if os.path.isdir(extension):
-            try:
-                options.add_extension(extension)
-                logger("added extension %s" % extension)
-            except Exception as exc:  # noqa: BLE001
-                logger("extension add failed: %s" % exc)
-
+    headless = bool(
+        headless or os.environ.get("GROK_REGISTER_CHROMIUM_HEADLESS") == "1"
+    )
     if headless:
         try:
             options.headless(True)
@@ -152,41 +143,16 @@ def _mint_tls_get():
     return state
 
 def clear_page_session(page: Any, browser: Optional[Any] = None, log: Optional[LogFn] = None) -> None:
-    logger = log or _noop_log
-    try:
-        if page is not None:
-            try:
-                page.get("about:blank")
-            except Exception:
-                pass
-            for javascript in (
-                "try{localStorage.clear()}catch(e){}",
-                "try{sessionStorage.clear()}catch(e){}",
-            ):
-                try:
-                    page.run_js(javascript)
-                except Exception:
-                    pass
-        for target in (page, browser):
-            if target is None:
-                continue
-            try:
-                target.set.cookies.clear()  # type: ignore[attr-defined]
-                logger("mint session cookies cleared")
-                break
-            except Exception:
-                try:
-                    cookies = target.cookies()
-                    if isinstance(cookies, list):
-                        for cookie in cookies:
-                            try:
-                                target.set.cookies.remove(cookie)  # type: ignore[attr-defined]
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-    except Exception as exc:
-        logger("clear_page_session: %s" % exc)
+    """Clear each authenticated origin before reusing a browser for another account."""
+    for origin in ("https://accounts.x.ai", "https://auth.x.ai", "https://grok.com"):
+        page.run_cdp("Storage.clearDataForOrigin", origin=origin,
+                     storageTypes="all")
+    browser.set.cookies.clear()
+    # A fresh tab gives the next account a fresh sessionStorage namespace.
+    new_page = browser.new_tab()
+    page.close()
+    (log or _noop_log)("mint browser site storage and cookies cleared")
+    return new_page
 
 def normalize_cookies(cookies: Any):
     output = []
@@ -326,7 +292,15 @@ def acquire_mint_browser(proxy: Optional[str] = None, headless: bool = False, re
         browser, page = create_standalone_page(proxy=proxy, headless=headless, log=logger)
         state.update({"browser": browser, "page": page, "served": 0, "proxy": proxy_key, "headless": bool(headless)})
         return browser, page, False
-    clear_page_session(state["page"], browser=state["browser"], log=logger)
+    try:
+        state["page"] = clear_page_session(state["page"], browser=state["browser"], log=logger)
+    except Exception as exc:
+        # A failed cleanup must never hand a previous account's session to the next.
+        logger("mint session cleanup failed, recreating browser: %s" % exc)
+        close_standalone(state["browser"])
+        browser, page = create_standalone_page(proxy=proxy, headless=headless, log=logger)
+        state.update({"browser": browser, "page": page, "served": 0, "proxy": proxy_key, "headless": bool(headless)})
+        return browser, page, False
     return state["browser"], state["page"], False
 
 def release_mint_browser(owned: bool, success: bool, log: Optional[LogFn] = None) -> None:

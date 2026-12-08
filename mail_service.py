@@ -1,50 +1,295 @@
 """接入临时邮箱服务并负责邮箱创建、邮件轮询和验证码提取。"""
+import hashlib
 import re
 import secrets
 import string
 import time
+import urllib.parse
+from email import policy
+from email.header import decode_header
+from email.message import Message
+from email.parser import BytesParser
+from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 
 from curl_cffi import requests
+from registration_flow import VerificationCodeUnavailable
 
 DUCKMAIL_API_BASE = "https://api.duckmail.sbs"
 
 YYDS_API_BASE = "https://maliapi.215.im/v1"
+CLOUDMAIL_AUTH_CONVERGENCE_SECONDS = 70.0
 
 
 config = {}
 _cf_domain_index = 0
 _cloudmail_domain_index = 0
-_OWN_NAMES = {'cloudmail_get_email_and_token', 'get_messages', 'cloudflare_get_messages', 'get_yyds_api_key', 'yyds_generate_username', 'yyds_get_domains', 'yyds_get_email_and_token', 'yyds_get_oai_code', 'get_email_provider', 'cloudflare_get_domains', 'extract_verification_code', 'get_cloudflare_api_base', 'cloudflare_apply_auth_params', 'duckmail_get_oai_code', 'create_account', 'get_yyds_jwt', 'get_message_detail', 'yyds_create_account', 'get_duckmail_api_key', 'get_cloudflare_path', 'cloudflare_create_account', 'cloudflare_get_token', 'cloudflare_get_oai_code', 'get_cloudmail_public_token', 'generate_username', 'yyds_get_message_detail', 'cloudflare_next_default_domain', 'yyds_get_messages', 'yyds_get_token', 'get_domains', 'get_token', 'cloudflare_create_temp_address', 'get_cloudflare_api_key', 'get_cloudmail_path', 'get_cloudmail_api_base', 'cloudmail_get_oai_code', 'cloudflare_build_headers', 'cloudflare_is_admin_create_path', 'cloudmail_next_domain', 'cloudflare_get_message_detail', 'cloudmail_get_messages', 'get_user_agent', 'yyds_pick_domain', '_pick_list_payload', 'get_email_and_token', 'get_oai_code', 'get_cloudflare_auth_mode', 'pick_domain'}
+
+
+class CloudMailAuthError(RuntimeError):
+    """Cloud Mail public token is rejected by the configured instance."""
+
+
+def _detail_retry_attempt(state, message_id, now=None):
+    """Return a 1-based detail-fetch attempt when due, otherwise 0.
+
+    A message is never permanently discarded merely because it has already
+    been inspected several times. Detail retries back off while the enclosing
+    mailbox timeout remains authoritative.
+    """
+    current = time.time() if now is None else float(now)
+    key = str(message_id)
+    record = state.setdefault(key, {"attempts": 0, "next_retry_at": 0.0})
+    if current < float(record.get("next_retry_at") or 0.0):
+        return 0
+    attempt = int(record.get("attempts") or 0) + 1
+    record["attempts"] = attempt
+    delay = min(15.0, 2.0 * (2 ** max(0, attempt - 1)))
+    record["next_retry_at"] = current + delay
+    return attempt
+
+_OWN_NAMES = {'cloudmail_build_headers', 'cloudmail_preflight', 'cloudmail_wait_for_auth', 'cloudmail_get_email_and_token', 'get_messages', 'cloudflare_get_messages', 'get_yyds_api_key', 'yyds_generate_username', 'yyds_get_domains', 'yyds_get_email_and_token', 'yyds_get_oai_code', 'get_email_provider', 'cloudflare_get_domains', 'extract_verification_code', 'get_cloudflare_api_base', 'cloudflare_apply_auth_params', 'duckmail_get_oai_code', 'create_account', 'get_yyds_jwt', 'get_message_detail', 'yyds_create_account', 'get_duckmail_api_key', 'get_cloudflare_path', 'cloudflare_create_account', 'cloudflare_get_token', 'cloudflare_get_oai_code', 'get_cloudmail_public_token', 'generate_username', 'yyds_get_message_detail', 'cloudflare_next_default_domain', 'yyds_get_messages', 'yyds_get_token', 'get_domains', 'get_token', 'cloudflare_create_temp_address', 'get_cloudflare_api_key', 'get_cloudmail_path', 'get_cloudmail_api_base', 'cloudmail_get_oai_code', 'cloudflare_build_headers', 'cloudflare_is_admin_create_path', 'cloudmail_next_domain', 'cloudflare_get_message_detail', 'cloudmail_get_messages', 'get_user_agent', 'yyds_pick_domain', '_pick_list_payload', 'get_email_and_token', 'release_email_lease', 'get_oai_code', 'get_cloudflare_auth_mode', 'pick_domain'}
+
+
+_RUNTIME_DEPENDENCIES = (
+    "http_get", "http_post", "sleep_with_cancel", "raise_if_cancelled",
+    "outlook_runtime", "domain_allocator",
+)
 
 
 def bind_runtime(namespace):
     global config
     config = namespace.get("config", config)
-    for name, value in namespace.items():
-        if name.startswith("__") or name in _OWN_NAMES or name in {"config", "_cf_domain_index", "_cloudmail_domain_index"}:
+    for name in _RUNTIME_DEPENDENCIES:
+        if name in namespace:
+            globals()[name] = namespace[name]
+
+
+class _HTMLTextParser(HTMLParser):
+    _BLOCK_TAGS = {
+        "address", "article", "aside", "blockquote", "br", "dd", "div", "dl",
+        "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
+        "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol",
+        "p", "pre", "section", "table", "td", "th", "tr", "ul",
+    }
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.suppressed = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.suppressed.append(tag)
+        elif not self.suppressed and tag in self._BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            if tag in self.suppressed:
+                self.suppressed.remove(tag)
+        elif not self.suppressed and tag in self._BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.suppressed:
+            self.parts.append(data)
+
+    def text(self):
+        value = "".join(self.parts)
+        lines = [re.sub(r"[ \t\f\v]+", " ", line).strip() for line in value.splitlines()]
+        return "\n".join(line for line in lines if line)
+
+
+def _html_to_text(value):
+    parser = _HTMLTextParser()
+    parser.feed(str(value or ""))
+    parser.close()
+    return parser.text()
+
+
+def _decode_header_value(value):
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    raw = str(value or "")
+    if "=?" not in raw:
+        return raw
+    parts = []
+    for fragment, charset in decode_header(raw):
+        if isinstance(fragment, bytes):
+            try:
+                parts.append(fragment.decode(charset or "utf-8", errors="replace"))
+            except LookupError:
+                parts.append(fragment.decode("utf-8", errors="replace"))
+        else:
+            parts.append(fragment)
+    return "".join(parts)
+
+
+def _looks_like_rfc822(value):
+    if isinstance(value, bytes):
+        header = value[:8192].decode("ascii", errors="ignore")
+    else:
+        header = str(value or "")[:8192]
+    if "\n\n" not in header and "\r\n\r\n" not in header:
+        return False
+    header = re.split(r"\r?\n\r?\n", header, maxsplit=1)[0]
+    return bool(re.search(
+        r"(?im)^(?:from|to|cc|date|subject|mime-version|content-type|"
+        r"content-transfer-encoding|message-id):",
+        header,
+    ))
+
+
+def _parse_rfc822(value):
+    if isinstance(value, Message):
+        return value
+    if not isinstance(value, (str, bytes)) or not _looks_like_rfc822(value):
+        return None
+    raw = value if isinstance(value, bytes) else value.encode("utf-8", errors="replace")
+    try:
+        return BytesParser(policy=policy.default).parsebytes(raw)
+    except Exception:
+        return None
+
+
+def _decode_mime_part(part):
+    payload = part.get_payload(decode=True)
+    if payload is None:
+        payload = part.get_payload()
+        if isinstance(payload, bytes):
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                return payload.decode(charset, errors="replace")
+            except LookupError:
+                return payload.decode("utf-8", errors="replace")
+        return payload if isinstance(payload, str) else ""
+
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return payload.decode(charset, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+
+def _iter_mime_body_parts(part):
+    if part.get_content_disposition() == "attachment":
+        return
+    payload = part.get_payload()
+    if part.is_multipart() and isinstance(payload, list):
+        for child in payload:
+            yield from _iter_mime_body_parts(child)
+    else:
+        yield part
+
+
+def _mime_message_text(message):
+    plain_parts = []
+    html_parts = []
+    for part in _iter_mime_body_parts(message):
+        content_type = part.get_content_type().lower()
+        if content_type not in ("text/plain", "text/html"):
             continue
-        globals()[name] = value
+        try:
+            value = _decode_mime_part(part)
+        except Exception:
+            continue
+        if not value.strip():
+            continue
+        if content_type == "text/plain":
+            plain_parts.append(value)
+        else:
+            html_parts.append(_html_to_text(value))
+    return "\n".join(plain_parts + html_parts)
+
+
+def _source_values(value):
+    if isinstance(value, (list, tuple)):
+        return value
+    return (value,)
+
+
+def _body_value_text(value, html=False):
+    if isinstance(value, dict):
+        content = value.get("content") or value.get("text") or ""
+        content_type = str(value.get("contentType") or value.get("content_type") or "").lower()
+        html = html or content_type == "html"
+        value = content
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    html = html or bool(re.search(
+        r"(?is)<(?:html|head|body|style|script|div|p|br|table|span|a|ul|ol)\b",
+        value,
+    ))
+    return _html_to_text(value) if html else value
 
 
 def normalize_mail_body(*sources):
-    """Return normalized text from provider payloads with string/list HTML support."""
+    """Normalize provider text and RFC822/MIME payloads into readable body text."""
     parts = []
     for source in sources:
+        if isinstance(source, Message):
+            value = _mime_message_text(source)
+            if value:
+                parts.append(value)
+            continue
+        if isinstance(source, (str, bytes)):
+            message = _parse_rfc822(source)
+            value = _mime_message_text(message) if message is not None else _body_value_text(source)
+            if value.strip():
+                parts.append(value)
+            continue
         if not isinstance(source, dict):
             continue
-        for key in ("text", "raw", "content", "intro", "body", "snippet"):
-            value = source.get(key)
-            values = value if isinstance(value, (list, tuple)) else [value]
-            for item in values:
-                if isinstance(item, str) and item.strip():
-                    parts.append(item)
-        html_value = source.get("html")
-        html_items = html_value if isinstance(html_value, (list, tuple)) else [html_value]
-        for item in html_items:
-            if isinstance(item, str) and item.strip():
-                parts.append(re.sub(r"<[^>]+>", " ", item))
+
+        raw = source.get("raw")
+        message = _parse_rfc822(raw)
+        if message is not None:
+            value = _mime_message_text(message)
+            if value:
+                parts.append(value)
+
+        for key in ("text", "content", "intro", "body", "snippet"):
+            for item in _source_values(source.get(key)):
+                value = _body_value_text(item)
+                if value:
+                    parts.append(value)
+
+        for item in _source_values(source.get("html")):
+            value = _body_value_text(item, html=True)
+            if value:
+                parts.append(value)
+
+        if raw is not None and message is None:
+            for item in _source_values(raw):
+                value = _body_value_text(item)
+                if value:
+                    parts.append(value)
+
     return "\n".join(parts)
+
+
+def normalize_mail_message(*sources):
+    """Return the first decoded subject and normalized body from provider payloads."""
+    subject = ""
+    for source in sources:
+        if isinstance(source, Message):
+            subject = _decode_header_value(source.get("Subject", ""))
+        elif isinstance(source, (str, bytes)):
+            message = _parse_rfc822(source)
+            if message is not None:
+                subject = _decode_header_value(message.get("Subject", ""))
+        elif isinstance(source, dict):
+            subject = _decode_header_value(source.get("subject", ""))
+            if not subject:
+                message = _parse_rfc822(source.get("raw"))
+                if message is not None:
+                    subject = _decode_header_value(message.get("Subject", ""))
+        if subject:
+            break
+    return subject, normalize_mail_body(*sources)
 
 
 def _pick_list_payload(data):
@@ -82,7 +327,7 @@ def cloudflare_build_headers(content_type=False):
             headers["X-API-Key"] = key
         elif mode == "x-admin-auth":
             headers["x-admin-auth"] = key
-        elif mode != "none":
+        elif mode not in ("none", "query-key"):
             headers["Authorization"] = f"Bearer {key}"
     return headers
 
@@ -109,13 +354,12 @@ def cloudflare_create_temp_address(api_base):
         payload = {"name": generate_username(10), "enablePrefix": True}
         if domain:
             payload["domain"] = domain
-        headers = cloudflare_build_headers(content_type=True)
     else:
         payload = {}
         if domain:
             payload["domain"] = domain
-        headers = {"Content-Type": "application/json"}
-    resp = http_post(url, json=payload, headers=headers)
+    headers = cloudflare_build_headers(content_type=True)
+    resp = http_post(url, json=payload, headers=headers, params=cloudflare_apply_auth_params())
     resp.raise_for_status()
     try:
         data = resp.json()
@@ -189,8 +433,7 @@ def cloudflare_get_oai_code(
     if not api_base:
         raise Exception("Cloudflare API Base 未配置")
     deadline = time.time() + timeout
-    # 同一封邮件正文可能延迟可读，允许多次重试解析，避免偶发漏码
-    seen_attempts = {}
+    detail_retries = {}
     next_resend_at = time.time() + 35
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
@@ -217,13 +460,8 @@ def cloudflare_get_oai_code(
             msg_id = msg.get("id") or msg.get("msgid")
             if not msg_id:
                 continue
-            attempt = int(seen_attempts.get(msg_id, 0))
-            if attempt >= 5:
-                continue
-            seen_attempts[msg_id] = attempt + 1
             recipients = [t.get("address", "").lower() for t in (msg.get("to") or [])]
             msg_addr = str(msg.get("address", "")).lower()
-            # 优先匹配目标邮箱；若结构不一致也允许继续解析，避免接口字段漂移导致漏码
             address_matched = True
             if recipients:
                 address_matched = email.lower() in recipients
@@ -233,20 +471,29 @@ def cloudflare_get_oai_code(
                 if log_callback:
                     log_callback(f"[Debug] 跳过疑似非目标邮件 id={msg_id} address={msg_addr} to={recipients}")
                 continue
-            # 先直接从列表项取内容，避免 detail 接口差异导致漏码
-            subject = str(msg.get("subject", "") or "")
-            combined = normalize_mail_body(msg)
-            # 再尝试 detail 接口补全内容
-            try:
-                detail = cloudflare_get_message_detail(api_base, dev_token, msg_id)
-                detail_body = normalize_mail_body(detail)
-                if detail_body:
-                    combined += "\n" + detail_body
-                if not subject:
-                    subject = str(detail.get("subject", "") or "")
-            except Exception as exc:
-                if log_callback:
-                    log_callback(f"[Debug] Cloudflare detail接口失败，改用列表内容解析: {exc}")
+
+            # Always inspect the latest list payload. Some providers fill the
+            # same message object in-place after the initial notification.
+            subject, combined = normalize_mail_message(msg)
+
+            detail_attempt = _detail_retry_attempt(detail_retries, msg_id)
+            if detail_attempt:
+                try:
+                    detail = cloudflare_get_message_detail(api_base, dev_token, msg_id)
+                    detail_subject, detail_body = normalize_mail_message(detail)
+                    if detail_body:
+                        combined += "\n" + detail_body
+                    if detail_subject:
+                        combined += "\n" + detail_subject
+                        if not subject:
+                            subject = detail_subject
+                except Exception as exc:
+                    if log_callback:
+                        log_callback(
+                            f"[Debug] Cloudflare detail接口失败，保留列表内容继续等待: "
+                            f"id={msg_id} attempt={detail_attempt}: {exc}"
+                        )
+
             if log_callback:
                 log_callback(f"[Debug] Cloudflare 收到邮件: {subject}")
             code = extract_verification_code(combined, subject)
@@ -254,10 +501,11 @@ def cloudflare_get_oai_code(
                 if log_callback:
                     log_callback(f"[*] Cloudflare 从邮件中提取到验证码: {code}")
                 return code
-            elif log_callback:
-                log_callback(f"[Debug] 邮件已解析但未提取到验证码 id={msg_id} attempt={seen_attempts[msg_id]}")
+            if log_callback:
+                attempts = int(detail_retries.get(str(msg_id), {}).get("attempts") or 0)
+                log_callback(f"[Debug] 邮件已解析但未提取到验证码 id={msg_id} detail_attempts={attempts}")
         sleep_with_cancel(poll_interval, cancel_callback)
-    raise Exception(f"Cloudflare 在 {timeout}s 内未收到验证码邮件")
+    raise VerificationCodeUnavailable(f"Cloudflare 在 {timeout}s 内未收到验证码邮件")
 
 def cloudflare_get_token(api_base, address, password, api_key=None):
     headers = cloudflare_build_headers(content_type=True)
@@ -291,9 +539,194 @@ def cloudflare_next_default_domain():
     domains = [x.strip() for x in str(config.get("defaultDomains", "") or "").split(",") if x.strip()]
     if not domains:
         return ""
+    allocator = globals().get("domain_allocator")
+    if allocator is not None:
+        return allocator.next("cloudflare", domains)
     domain = domains[_cf_domain_index % len(domains)]
     _cf_domain_index += 1
     return domain
+
+def cloudmail_build_headers():
+    """Build the official Cloud Mail public API headers.
+
+    maillab/cloud-mail expects the raw public token in Authorization, without
+    a Bearer prefix.
+    """
+    public_token = get_cloudmail_public_token()
+    if not public_token:
+        raise Exception("Cloud Mail Public Token 未配置")
+    return {
+        "Authorization": public_token,
+        "Content-Type": "application/json",
+    }
+
+
+def _cloudmail_token_warnings():
+    raw = str(config.get("cloudmail_public_token", "") or "")
+    token = raw.strip()
+    warnings = []
+    if raw != token:
+        warnings.append("Public Token 含有首尾空白，程序会去除这些空白")
+    if token.lower().startswith("bearer "):
+        warnings.append("Public Token 不应包含 Bearer 前缀")
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        warnings.append("Public Token 不应包含包裹引号")
+    if token.startswith("{") or token.startswith("["):
+        warnings.append("Public Token 看起来像 JSON，而不是 token 本身")
+    return warnings
+
+
+def _cloudmail_network_label():
+    try:
+        from browser_runtime import get_configured_proxy
+        proxy = str(get_configured_proxy() or "").strip()
+    except Exception:
+        proxy = ""
+    if not proxy:
+        return "direct"
+    raw = proxy if "://" in proxy else "http://" + proxy
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname or "unknown"
+        port = parsed.port
+        scheme = parsed.scheme or "proxy"
+        return f"{scheme}://{host}:{port}" if port else f"{scheme}://{host}"
+    except Exception:
+        return "proxy"
+
+
+def _cloudmail_auth_context():
+    token = get_cloudmail_public_token()
+    api_base = get_cloudmail_api_base()
+    try:
+        host = urllib.parse.urlsplit(api_base).netloc or api_base
+    except Exception:
+        host = api_base
+    fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:8] if token else "none"
+    return (
+        f"host={host or 'unknown'} path={get_cloudmail_path()} "
+        f"token_len={len(token)} token_fp={fingerprint} network={_cloudmail_network_label()}"
+    )
+
+
+def _cloudmail_auth_error_message(persistent=False, elapsed=None):
+    if not persistent:
+        return "Cloud Mail Public Token 验证失败"
+    seconds = max(int(float(elapsed or 0)), 0)
+    return (
+        f"Cloud Mail Public Token 持续验证失败（约 {seconds}s）。当前请求中的 token 与该 Cloud Mail "
+        "实例保存的 Public Token 不一致；这已超过 Workers KV 收敛等待窗口。请检查 "
+        "cloudmail_api_base、Public Token，以及 Cloud Mail Worker 的 KV namespace 绑定。"
+        f" 诊断: {_cloudmail_auth_context()}"
+    )
+
+
+def _cloudmail_is_auth_failure(response, data=None):
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if status_code == 401:
+        return True
+    if not isinstance(data, dict):
+        return False
+    result_code = data.get("code")
+    if result_code in (401, "401"):
+        return True
+    message = str(data.get("message") or "").strip().lower()
+    return message in {"token验证失败", "token validation failed"}
+
+
+def cloudmail_wait_for_auth(
+    address,
+    timeout=CLOUDMAIL_AUTH_CONVERGENCE_SECONDS,
+    log_callback=None,
+    cancel_callback=None,
+    initial_failure=False,
+):
+    """Wait briefly for Cloud Mail's singleton Workers KV token to converge.
+
+    Only 401/public-token failures are retried. The request keeps the current
+    network/proxy context; no proxy switching, token regeneration or auth
+    scheme fallback is attempted.
+    """
+    timeout = max(float(timeout or 0), 0.0)
+    started = time.time()
+    deadline = started + timeout
+    offsets = (5.0, 15.0, 30.0, 60.0) if initial_failure else (0.0, 5.0, 15.0, 30.0, 60.0)
+    last_error = None
+    announced = False
+
+    for offset in offsets:
+        if offset > timeout:
+            break
+        wait_for = started + offset - time.time()
+        if wait_for > 0:
+            sleep_with_cancel(wait_for, cancel_callback)
+        raise_if_cancelled(cancel_callback)
+        try:
+            return cloudmail_get_messages(address)
+        except CloudMailAuthError as exc:
+            last_error = exc
+            if log_callback and not announced:
+                log_callback(
+                    "[!] Cloud Mail Public Token 暂时验证失败，将保持当前网络出口等待 Workers KV 收敛: "
+                    + _cloudmail_auth_context()
+                )
+                announced = True
+
+    if last_error is not None and time.time() < deadline:
+        sleep_with_cancel(max(deadline - time.time(), 0.0), cancel_callback)
+        raise_if_cancelled(cancel_callback)
+        try:
+            return cloudmail_get_messages(address)
+        except CloudMailAuthError as exc:
+            last_error = exc
+
+    if last_error is not None:
+        elapsed = max(time.time() - started, timeout)
+        raise CloudMailAuthError(
+            _cloudmail_auth_error_message(persistent=True, elapsed=elapsed)
+        ) from last_error
+
+    return cloudmail_get_messages(address)
+
+
+def cloudmail_preflight(
+    log_callback=None,
+    cancel_callback=None,
+    auth_timeout=CLOUDMAIL_AUTH_CONVERGENCE_SECONDS,
+    defer_until_slot=True,
+):
+    """Verify Cloud Mail auth in the same slot/network context as registration.
+
+    run_registration_common still calls this once for compatibility. That
+    early call is deliberately deferred; registration_flow performs the real
+    check after begin_registration_slot() and before browser startup.
+    """
+    if defer_until_slot:
+        if log_callback:
+            log_callback("[Debug] Cloud Mail 鉴权预检已延后到当前注册 slot / Proxy Lease 建立后")
+        return None
+
+    for warning in _cloudmail_token_warnings():
+        if log_callback:
+            log_callback(f"[!] Cloud Mail 配置提示: {warning}")
+
+    try:
+        cloudmail_wait_for_auth(
+            "__grok_register_preflight__@invalid.local",
+            timeout=auth_timeout,
+            log_callback=log_callback,
+            cancel_callback=cancel_callback,
+        )
+    except CloudMailAuthError:
+        raise
+    except Exception as exc:
+        if log_callback:
+            log_callback(f"[!] Cloud Mail 鉴权预检暂时无法完成，将在实际邮件轮询时继续检查: {exc}")
+        return False
+    if log_callback:
+        log_callback(f"[*] Cloud Mail Public Token 预检通过: {_cloudmail_auth_context()}")
+    return True
+
 
 def cloudmail_get_email_and_token():
     """生成无需预创建账号的 Cloud Mail 收件地址。"""
@@ -310,11 +743,11 @@ def cloudmail_get_email_and_token():
 
 def cloudmail_get_messages(address):
     api_base = get_cloudmail_api_base()
-    public_token = get_cloudmail_public_token()
     if not api_base:
         raise Exception("Cloud Mail API Base 未配置")
-    if not public_token:
+    if not get_cloudmail_public_token():
         raise Exception("Cloud Mail Public Token 未配置")
+
     payload = {
         "toEmail": address,
         "type": 0,
@@ -325,20 +758,28 @@ def cloudmail_get_messages(address):
     }
     resp = http_post(
         f"{api_base}{get_cloudmail_path()}",
-        headers={
-            "Authorization": public_token,
-            "Content-Type": "application/json",
-        },
+        headers=cloudmail_build_headers(),
         json=payload,
         timeout=20,
+        replay_safe=True,
     )
-    resp.raise_for_status()
+
+    data = None
     try:
         data = resp.json()
     except Exception:
+        if _cloudmail_is_auth_failure(resp):
+            raise CloudMailAuthError(_cloudmail_auth_error_message())
+        resp.raise_for_status()
         raise Exception(f"Cloud Mail 邮件接口返回非JSON: {resp.text[:300]}")
+
+    if _cloudmail_is_auth_failure(resp, data):
+        raise CloudMailAuthError(_cloudmail_auth_error_message())
+
+    resp.raise_for_status()
     if not isinstance(data, dict):
         raise Exception(f"Cloud Mail 邮件接口返回格式错误: {data}")
+
     result_code = data.get("code")
     if result_code not in (None, 200, "200"):
         raise Exception(
@@ -358,11 +799,11 @@ def cloudmail_get_oai_code(
     cancel_callback=None,
     resend_callback=None,
 ):
-    # dev_token 是为了保持现有邮箱 Provider 调用契约；Cloud Mail 使用配置中的公共 Token。
     _ = dev_token
     deadline = time.time() + timeout
     seen_attempts = {}
     next_resend_at = time.time() + 35
+    auth_recovery_used = False
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
         if resend_callback and time.time() >= next_resend_at:
@@ -376,6 +817,20 @@ def cloudmail_get_oai_code(
             next_resend_at = time.time() + 35
         try:
             messages = cloudmail_get_messages(email)
+        except CloudMailAuthError:
+            if auth_recovery_used:
+                raise
+            remaining = max(deadline - time.time(), 0.0)
+            if remaining <= 0:
+                raise
+            auth_recovery_used = True
+            messages = cloudmail_wait_for_auth(
+                email,
+                timeout=min(CLOUDMAIL_AUTH_CONVERGENCE_SECONDS, remaining),
+                log_callback=log_callback,
+                cancel_callback=cancel_callback,
+                initial_failure=True,
+            )
         except Exception as exc:
             if log_callback:
                 log_callback(f"[Debug] Cloud Mail 拉取邮件列表失败: {exc}")
@@ -387,18 +842,12 @@ def cloudmail_get_oai_code(
             msg_id = msg.get("emailId") or msg.get("email_id") or msg.get("id")
             if not msg_id:
                 continue
-            attempt = int(seen_attempts.get(msg_id, 0))
-            if attempt >= 5:
-                continue
-            seen_attempts[msg_id] = attempt + 1
-            target_address = str(
-                msg.get("toEmail") or msg.get("to_email") or ""
-            ).strip().lower()
+            seen_attempts[msg_id] = int(seen_attempts.get(msg_id, 0)) + 1
+            target_address = str(msg.get("toEmail") or msg.get("to_email") or "").strip().lower()
             if target_address and target_address != email.lower():
                 continue
             code_value = str(msg.get("code", "") or "").strip()
-            combined = normalize_mail_body(msg)
-            subject = str(msg.get("subject", "") or "")
+            subject, combined = normalize_mail_message(msg)
             if log_callback:
                 log_callback(f"[Debug] Cloud Mail 收到邮件: {subject}")
             code = extract_verification_code(combined, subject)
@@ -414,7 +863,7 @@ def cloudmail_get_oai_code(
                     f"id={msg_id} attempt={seen_attempts[msg_id]}"
                 )
         sleep_with_cancel(poll_interval, cancel_callback)
-    raise Exception(f"Cloud Mail 在 {timeout}s 内未收到验证码邮件")
+    raise VerificationCodeUnavailable(f"Cloud Mail 在 {timeout}s 内未收到验证码邮件")
 
 def cloudmail_next_domain():
     """按配置轮换选择 Cloud Mail 无人收件域名。"""
@@ -426,6 +875,9 @@ def cloudmail_next_domain():
     ]
     if not domains:
         return ""
+    allocator = globals().get("domain_allocator")
+    if allocator is not None:
+        return allocator.next("cloudmail", domains)
     domain = domains[_cloudmail_domain_index % len(domains)]
     _cloudmail_domain_index += 1
     return domain
@@ -449,7 +901,7 @@ def duckmail_get_oai_code(
     cancel_callback=None,
 ):
     deadline = time.time() + timeout
-    seen_attempts = {}
+    detail_retries = {}
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
         try:
@@ -466,18 +918,26 @@ def duckmail_get_oai_code(
             recipients = [t.get("address", "").lower() for t in (msg.get("to") or [])]
             if email.lower() not in recipients:
                 continue
-            attempt = int(seen_attempts.get(msg_id, 0))
-            if attempt >= 5:
+
+            subject, combined = normalize_mail_message(msg)
+            code = extract_verification_code(combined, subject)
+            if code:
+                if log_callback:
+                    log_callback(f"[*] 从邮件列表中提取到验证码: {code}")
+                return code
+
+            detail_attempt = _detail_retry_attempt(detail_retries, msg_id)
+            if not detail_attempt:
                 continue
-            seen_attempts[msg_id] = attempt + 1
             try:
                 detail = get_message_detail(dev_token, msg_id)
             except Exception as exc:
                 if log_callback:
-                    log_callback(f"[Debug] 获取邮件详情失败: {exc}")
+                    log_callback(f"[Debug] 获取邮件详情失败 id={msg_id} attempt={detail_attempt}: {exc}")
                 continue
-            combined = normalize_mail_body(detail)
-            subject = detail.get("subject", "")
+            detail_subject, detail_body = normalize_mail_message(detail)
+            combined = "\n".join(part for part in (combined, detail_body) if part)
+            subject = detail_subject or subject
             if log_callback:
                 log_callback(f"[Debug] 收到邮件: {subject}")
             code = extract_verification_code(combined, subject)
@@ -486,31 +946,65 @@ def duckmail_get_oai_code(
                     log_callback(f"[*] 从邮件中提取到验证码: {code}")
                 return code
         sleep_with_cancel(poll_interval, cancel_callback)
-    raise Exception(f"在 {timeout}s 内未收到验证码邮件")
+    raise VerificationCodeUnavailable(f"在 {timeout}s 内未收到验证码邮件")
+
+_CODE_TOKEN = r"(?:[A-Z0-9]{3}-[A-Z0-9]{3}|(?=[A-Z0-9]{0,7}\d)[A-Z0-9]{4,8})"
+_CODE_TOKEN_BOUNDARY = r"(?<![A-Z0-9])(" + _CODE_TOKEN + r")(?![A-Z0-9])"
+
+
+def _matching_codes(patterns, text):
+    return {
+        match.group(1).upper()
+        for pattern in patterns
+        for match in re.finditer(pattern, text, re.IGNORECASE)
+    }
+
 
 def extract_verification_code(text, subject=""):
-    if subject:
-        subject_patterns = [
-            r"^([A-Z0-9]{3}-[A-Z0-9]{3})\s+xAI\b",
-            r"\b(?:confirmation|verification)\s+code\s*:\s*([A-Z0-9]{3}-[A-Z0-9]{3})\b",
-        ]
-        for pattern in subject_patterns:
-            match = re.search(pattern, subject, re.IGNORECASE)
-            if match:
-                return match.group(1)
-    match = re.search(r"\b([A-Z0-9]{3}-[A-Z0-9]{3})\b", text, re.IGNORECASE)
-    if match:
-        return match.group(1)
-    patterns = [
-        r"verification\s+code[:\s]+(\d{4,8})",
-        r"your\s+code[:\s]+(\d{4,8})",
-        r"confirm(?:ation)?\s+code[:\s]+(\d{4,8})",
+    """Extract xAI verification codes by subject, explicit context, then safe fallback."""
+    subject = _decode_header_value(subject)
+    text = str(text or "")
+
+    legacy_subject = re.match(
+        r"^\s*([A-Z0-9]{3}-[A-Z0-9]{3})(?![A-Z0-9])\s+xAI\b",
+        subject,
+        re.IGNORECASE,
+    )
+    if legacy_subject:
+        return legacy_subject.group(1).upper()
+
+    subject_patterns = [
+        r"\b(?:confirm(?:ation)?|verification|security|one[-\s]?time)\s+"
+        r"(?:code|pin|passcode)\s*(?:is\s+|[:：]\s*|\s+)"
+        + _CODE_TOKEN_BOUNDARY,
     ]
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            return match.group(1)
-    return None
+    subject_codes = _matching_codes(subject_patterns, subject)
+    if subject_codes:
+        return next(iter(subject_codes)) if len(subject_codes) == 1 else None
+
+    context_patterns = [
+        r"\b(?:confirm(?:ation)?|verification|security|one[-\s]?time)\s*"
+        r"(?:code|pin|passcode)\s*(?:is\s+|[:：]\s*|\s+)"
+        + _CODE_TOKEN_BOUNDARY,
+        r"\b(?:your\s+code|code|pin|passcode)\s*(?:is\s+|[:：]\s*|\s+)"
+        + _CODE_TOKEN_BOUNDARY,
+        r"(?:验证码|确认码|校验码|一次性密码)\s*(?:是|为|[:：])?\s*"
+        + _CODE_TOKEN_BOUNDARY,
+        _CODE_TOKEN_BOUNDARY
+        + r"\s*(?:is\s+your\s+(?:confirmation|verification|security)?\s*"
+        r"(?:code|pin|passcode)|(?:confirmation|verification)\s+code|作为您的验证码)",
+    ]
+    contextual_codes = _matching_codes(context_patterns, text)
+    if len(contextual_codes) == 1:
+        return next(iter(contextual_codes))
+    if contextual_codes:
+        return None
+
+    # The legacy xAI format uses a single XXX-XXX token without body context.
+    # Do not guess when a message contains multiple different candidates.
+    candidates = _matching_codes([r"(?<![A-Z0-9])([A-Z0-9]{3}-[A-Z0-9]{3})(?![A-Z0-9])"], text)
+    trusted_context = re.search(r"\b(?:xAI|Grok)\b", subject + "\n" + text, re.IGNORECASE)
+    return next(iter(candidates)) if len(candidates) == 1 and trusted_context else None
 
 def generate_username(length=10):
     chars = string.ascii_lowercase + string.digits
@@ -556,8 +1050,16 @@ def get_domains(api_key=None):
 def get_duckmail_api_key():
     return config.get("duckmail_api_key", "")
 
+def _get_outlook_runtime():
+    runtime = globals().get("outlook_runtime")
+    if runtime is None:
+        raise RuntimeError("Outlook 邮箱运行时未初始化")
+    return runtime
+
 def get_email_and_token(api_key=None):
     provider = get_email_provider()
+    if provider == "outlook":
+        return _get_outlook_runtime().acquire()
     if provider == "yyds":
         return yyds_get_email_and_token(api_key=api_key, jwt=get_yyds_jwt())
     if provider == "cloudmail":
@@ -619,6 +1121,12 @@ def get_email_and_token(api_key=None):
         raise Exception("获取 DuckMail token 失败")
     return address, token
 
+def release_email_lease(dev_token, email):
+    if get_email_provider() != "outlook":
+        return False
+    return _get_outlook_runtime().release_before_submit(dev_token, email)
+
+
 def get_email_provider():
     return config.get("email_provider", "duckmail")
 
@@ -644,6 +1152,16 @@ def get_oai_code(
     resend_callback=None,
 ):
     provider = get_email_provider()
+    if provider == "outlook":
+        return _get_outlook_runtime().wait_for_code(
+            dev_token,
+            email,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            log_callback=log_callback,
+            cancel_callback=cancel_callback,
+            resend_callback=resend_callback,
+        )
     if provider == "yyds":
         return yyds_get_oai_code(
             dev_token,
@@ -816,7 +1334,7 @@ def yyds_get_oai_code(
     cancel_callback=None,
 ):
     deadline = time.time() + timeout
-    seen_attempts = {}
+    detail_retries = {}
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
         try:
@@ -833,18 +1351,26 @@ def yyds_get_oai_code(
             to_addrs = [t.get("address", "").lower() for t in (msg.get("to") or [])]
             if address.lower() not in to_addrs:
                 continue
-            attempt = int(seen_attempts.get(msg_id, 0))
-            if attempt >= 5:
+
+            subject, combined = normalize_mail_message(msg)
+            code = extract_verification_code(combined, subject)
+            if code:
+                if log_callback:
+                    log_callback(f"[*] YYDS 从邮件列表中提取到验证码: {code}")
+                return code
+
+            detail_attempt = _detail_retry_attempt(detail_retries, msg_id)
+            if not detail_attempt:
                 continue
-            seen_attempts[msg_id] = attempt + 1
             try:
                 detail = yyds_get_message_detail(msg_id, token=token, jwt=jwt)
             except Exception as exc:
                 if log_callback:
-                    log_callback(f"[Debug] YYDS 获取邮件详情失败: {exc}")
+                    log_callback(f"[Debug] YYDS 获取邮件详情失败 id={msg_id} attempt={detail_attempt}: {exc}")
                 continue
-            combined = normalize_mail_body(detail)
-            subject = detail.get("subject", "")
+            detail_subject, detail_body = normalize_mail_message(detail)
+            combined = "\n".join(part for part in (combined, detail_body) if part)
+            subject = detail_subject or subject
             if log_callback:
                 log_callback(f"[Debug] YYDS 收到邮件: {subject}")
             code = extract_verification_code(combined, subject)
@@ -853,7 +1379,7 @@ def yyds_get_oai_code(
                     log_callback(f"[*] YYDS 从邮件中提取到验证码: {code}")
                 return code
         sleep_with_cancel(poll_interval, cancel_callback)
-    raise Exception(f"YYDS 在 {timeout}s 内未收到验证码邮件")
+    raise VerificationCodeUnavailable(f"YYDS 在 {timeout}s 内未收到验证码邮件")
 
 def yyds_get_token(address, api_key=None, jwt=None):
     key = api_key or get_yyds_api_key()
@@ -903,6 +1429,12 @@ class CloudflareMailClient:
         raw = (path or default_path).strip() or default_path
         return raw if raw.startswith("/") else "/" + raw
 
+    def build_auth_params(self, params=None):
+        merged = dict(params or {})
+        if self.api_key and self.auth_mode == "query-key":
+            merged["key"] = self.api_key
+        return merged
+
     def build_auth_headers(self, content_type=False):
         headers = {"Content-Type": "application/json"} if content_type else {}
         if not self.api_key:
@@ -933,7 +1465,8 @@ class CloudflareMailClient:
             headers = self.build_auth_headers(content_type=True)
         elif str(domain).strip():
             payload["domain"] = str(domain).strip()
-        response = requests.post(self.api_base + self.create_path, json=payload, headers=headers, timeout=self.timeout)
+        headers = self.build_auth_headers(content_type=True)
+        response = requests.post(self.api_base + self.create_path, json=payload, headers=headers, params=self.build_auth_params(), timeout=self.timeout)
         response.raise_for_status()
         data, raw = self.json_or_text(response)
         if not data:
@@ -986,16 +1519,4 @@ class CloudflareMailClient:
 
     @staticmethod
     def flatten_mail_text(item, detail):
-        subject = str(item.get("subject") or detail.get("subject") or "")
-        parts = []
-        for source in (item, detail):
-            for key in ("text", "raw", "content", "intro", "body", "snippet"):
-                value = source.get(key)
-                if isinstance(value, str) and value.strip():
-                    parts.append(value)
-            html_value = source.get("html")
-            if isinstance(html_value, str):
-                html_value = [html_value]
-            if isinstance(html_value, list):
-                parts.extend(re.sub(r"<[^>]+>", " ", item) for item in html_value if isinstance(item, str))
-        return subject, "\n".join(parts)
+        return normalize_mail_message(item, detail)

@@ -4,16 +4,23 @@ __pycache__/
 *.pyd
 .Python
 .venv/
+
+data/
 venv/
 env/
 
 accounts_*.txt
 mail_credentials.txt
+output/mailboxes/
 *.txt
 !requirements.txt
 
 config.json
 config.local.json
+proxy_pool_state.json
+/token.json
+/token.json.*
+.token-*.tmp
 
 *.log
 .DS_Store

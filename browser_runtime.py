@@ -9,9 +9,35 @@ from cpa_xai.proxyutil import (
     prepare_chromium_proxy,
     proxy_for_chromium,
 )
+from proxy_bridge import (
+    parse_proxy_url as _parse_proxy_url,
+    proxy_has_auth as _proxy_has_auth,
+    safe_proxy_port as _safe_proxy_port,
+)
+from proxy_pool import (
+    ProxyTransportError,
+    current_proxy_lease,
+    managed_proxy_active,
+    safe_proxy_error_text,
+)
 
 _config = {}
 _extension_path = ""
+
+
+def _legacy_extension_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "turnstilePatch")
+
+
+def _resolve_extension_path(explicit=None):
+    if explicit is not None:
+        candidate = str(explicit or "").strip()
+        return candidate if candidate and os.path.isdir(candidate) else ""
+    configured = str(_extension_path or "").strip()
+    if configured and os.path.isdir(configured):
+        return configured
+    legacy = _legacy_extension_path()
+    return legacy if os.path.isdir(legacy) else ""
 
 
 def configure_runtime(config_ref, extension_path=""):
@@ -21,36 +47,18 @@ def configure_runtime(config_ref, extension_path=""):
 
 
 def get_configured_proxy():
+    lease = current_proxy_lease()
+    if lease is not None:
+        return str(lease.proxy_url or "").strip()
+    mode = str(_config.get("proxy_mode", "auto") or "auto").strip().lower()
+    if mode == "direct" or mode in ("single", "pool"):
+        return ""
     return str(_config.get("proxy", "") or "").strip()
 
 
 def get_proxies():
     proxy = get_configured_proxy()
     return {"http": proxy, "https": proxy} if proxy else {}
-
-
-def _parse_proxy_url(proxy):
-    raw = str(proxy or "").strip()
-    if not raw:
-        return None
-    if "://" not in raw:
-        raw = "http://" + raw
-    try:
-        return urllib.parse.urlsplit(raw)
-    except Exception:
-        return None
-
-
-def _safe_proxy_port(parsed):
-    try:
-        return parsed.port
-    except Exception:
-        return None
-
-
-def _proxy_has_auth(proxy):
-    parsed = _parse_proxy_url(proxy)
-    return bool(parsed and parsed.hostname and (parsed.username is not None or parsed.password is not None))
 
 
 def _strip_proxy_auth(proxy):
@@ -105,23 +113,25 @@ def page_has_proxy_error(page_obj):
         return False
     text = "%s\n%s\n%s" % (url, title, body)
     text = text.lower()
-    return any(marker in text for marker in (
+    failed = any(marker in text for marker in (
         "err_proxy", "proxy connection failed", "proxy server",
         "proxy authentication", "tunnel connection failed",
         "无法连接到代理服务器", "代理服务器",
     ))
+    if failed and managed_proxy_active():
+        raise ProxyTransportError("Chromium 检测到代理连接错误页面")
+    return failed
 
 
 def prepare_browser_proxy(use_proxy=True, log_callback=None):
+    # Managed registration leases must never silently switch to another IP in
+    # the middle of an account. Legacy auto mode keeps the historical direct
+    # fallback behavior when callers explicitly pass use_proxy=False.
+    if managed_proxy_active():
+        use_proxy = True
     proxy = get_configured_proxy()
     if not use_proxy or not proxy:
         return "", None
-    parsed = _parse_proxy_url(proxy)
-    if _proxy_has_auth(proxy) and parsed and (parsed.scheme or "http").lower() not in ("http", "https"):
-        stripped = _strip_proxy_auth(proxy)
-        if log_callback:
-            log_callback("[!] Chromium 暂不直接支持该认证代理协议，已使用去认证代理地址，失败将回退直连")
-        return stripped, None
     logger = None
     if log_callback:
         logger = lambda message: log_callback("[*] 已为 Chromium启动本地认证代理桥: %s" % message.split(": ", 1)[-1]) if "started authenticated proxy bridge" in message else log_callback(message)
@@ -145,13 +155,31 @@ def apply_browser_proxy_option(options, proxy):
         options.set_argument("--proxy-server", proxy)
 
 
+def _configure_browser_environment(options):
+    browser_path = str(os.environ.get("CHROME_PATH") or "").strip()
+    if browser_path:
+        browser_path = os.path.abspath(os.path.expanduser(browser_path))
+        if not os.path.isfile(browser_path):
+            raise FileNotFoundError("CHROME_PATH does not exist: %s" % browser_path)
+        options.set_browser_path(browser_path)
+
+    if os.environ.get("GROK_REGISTER_CHROMIUM_HEADLESS") == "1":
+        options.headless(True)
+    if os.environ.get("GROK_REGISTER_CHROMIUM_NO_SANDBOX") == "1":
+        options.set_argument("--no-sandbox")
+    if os.environ.get("GROK_REGISTER_CHROMIUM_DISABLE_DEV_SHM_USAGE") == "1":
+        options.set_argument("--disable-dev-shm-usage")
+    return options
+
+
 def create_browser_options(browser_proxy="", extension_path=None):
     options = ChromiumOptions()
     options.auto_port()
     options.set_timeouts(base=1)
+    _configure_browser_environment(options)
     apply_browser_proxy_option(options, browser_proxy)
-    effective_extension = _extension_path if extension_path is None else str(extension_path or "")
-    if effective_extension and os.path.exists(effective_extension):
+    effective_extension = _resolve_extension_path(extension_path)
+    if effective_extension:
         options.add_extension(effective_extension)
     return options
 
@@ -173,6 +201,8 @@ def http_get(url, **kwargs):
         return requests.get(url, **request_kwargs)
     except Exception as exc:
         if is_proxy_connection_error(exc):
+            if managed_proxy_active():
+                raise ProxyTransportError(safe_proxy_error_text(exc)) from exc
             direct = dict(request_kwargs)
             direct.pop("proxies", None)
             return requests.get(url, **direct)
@@ -180,11 +210,14 @@ def http_get(url, **kwargs):
 
 
 def http_post(url, **kwargs):
+    replay_safe = bool(kwargs.pop("replay_safe", False))
     request_kwargs = _build_request_kwargs(**kwargs)
     try:
         return requests.post(url, **request_kwargs)
     except Exception as exc:
         if is_proxy_connection_error(exc):
+            if managed_proxy_active() or not replay_safe:
+                raise ProxyTransportError(safe_proxy_error_text(exc)) from exc
             direct = dict(request_kwargs)
             direct.pop("proxies", None)
             return requests.post(url, **direct)
